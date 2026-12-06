@@ -2,7 +2,7 @@ name: Upstream rebase
 
 on:
   schedule:
-    - cron: '0 3 * * 1' # Monday 03:00 UTC
+    - cron: '0 3 * * 1'
   workflow_dispatch:
     inputs:
       target:
@@ -76,6 +76,7 @@ jobs:
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          echo "base_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           git checkout -B "$BRANCH"
 
           if git rebase "refs/tags/$TAG" > rebase.log 2>&1; then
@@ -135,14 +136,30 @@ jobs:
           fi
 
       - name: Open or update pull request
+        id: pr
         if: steps.test.outputs.ok == 'true'
         env:
           TAG: ${{ steps.target.outputs.tag }}
           BRANCH: ${{ steps.target.outputs.branch }}
+          BASE_SHA: ${{ steps.rebase.outputs.base_sha }}
         run: |
-          git push --force origin "$BRANCH"
+          if ! git push --force origin "$BRANCH" 2> push.log; then
+            { echo "### git push"; echo '```'; cat push.log; echo '```'; } > failure.md
+            exit 1
+          fi
 
-          body="Rebased \`$BASE_BRANCH\` onto upstream \`$TAG\`. \`cargo test --workspace -- --skip=::egl\` passed in [run $GITHUB_RUN_ID]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body=$(cat <<BODY
+          Rebased \`$BASE_BRANCH\` ($BASE_SHA) onto upstream \`$TAG\`. \`cargo test --workspace -- --skip=::egl\` passed in [run $GITHUB_RUN_ID]($run_url).
+
+          This branch rewrites history, so GitHub's merge buttons would duplicate or rewrite commits. Land it by moving \`$BASE_BRANCH\` to this branch, then close this PR:
+
+          \`\`\`sh
+          git fetch origin $BRANCH
+          git push --force-with-lease=$BASE_BRANCH:$BASE_SHA origin FETCH_HEAD:refs/heads/$BASE_BRANCH
+          \`\`\`
+          BODY
+          )
           pr=$(gh pr list --head "$BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[0].number')
           if [ -n "$pr" ]; then
             gh pr edit "$pr" --body "$body"
@@ -151,11 +168,20 @@ jobs:
               --title "chore: rebase $BASE_BRANCH onto upstream $TAG" --body "$body"
           fi
 
+          issue=$(gh issue list --label "$ISSUE_LABEL" --state open --json number --jq '.[0].number')
+          if [ -n "$issue" ]; then
+            gh issue close "$issue" --comment "Rebase onto \`$TAG\` succeeded: $run_url"
+          fi
+
       - name: Open or update failure issue
-        if: steps.rebase.outputs.ok == 'false' || steps.test.outputs.ok == 'false'
+        if: >-
+          always() && (steps.rebase.outputs.ok == 'false' || steps.test.outputs.ok == 'false'
+          || steps.pr.outcome == 'failure')
         env:
           TAG: ${{ steps.target.outputs.tag }}
-          STAGE: ${{ steps.rebase.outputs.ok == 'false' && 'rebase' || 'tests' }}
+          STAGE: >-
+            ${{ steps.rebase.outputs.ok == 'false' && 'rebase'
+            || steps.test.outputs.ok == 'false' && 'tests' || 'pull request' }}
         run: |
           gh label create "$ISSUE_LABEL" --color D93F0B \
             --description 'Automatic upstream rebase failed' 2>/dev/null || true
@@ -166,7 +192,7 @@ jobs:
             echo
             echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo
-            cat failure.md
+            cat failure.md 2>/dev/null || echo "See the run log for details."
           } > issue.md
 
           issue=$(gh issue list --label "$ISSUE_LABEL" --state open --json number --jq '.[0].number')

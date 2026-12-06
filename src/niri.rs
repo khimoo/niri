@@ -3602,6 +3602,10 @@ impl Niri {
             return true;
         }
 
+        if self.layout.is_overlay_open() {
+            return false;
+        }
+
         let mon = self.layout.monitor_for_output(output).unwrap();
         if mon.render_above_top_layer() {
             return false;
@@ -3623,7 +3627,7 @@ impl Niri {
         output: &Output,
         pos_within_output: Point<f64, Logical>,
     ) -> bool {
-        if self.layout.is_overview_open() {
+        if self.layout.is_overview_open() || self.layout.is_overlay_open() {
             return false;
         }
 
@@ -7866,7 +7870,7 @@ impl Niri {
 
         if let Some(window) = self
             .layout
-            .workspaces_mut()
+            .all_workspaces_mut()
             .flat_map(|ws| ws.windows_mut())
             .find(|w| w.id() == pending.id)
         {

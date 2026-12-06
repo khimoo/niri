@@ -486,3 +486,44 @@ fn overlay_windows_survive_output_removal_and_reconnection() {
     act(&mut fixture, Action::OpenOverlay);
     assert_eq!(focused_app(&mut fixture).as_deref(), Some("overlay-hub"));
 }
+
+#[test]
+fn clicking_overlay_window_under_top_layer_focuses_it() {
+    use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
+    use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Anchor;
+    use wl_pointer::ButtonState::{Pressed, Released};
+
+    use super::client::LayerConfigureProps;
+
+    let (mut fixture, client) = setup();
+    let layer = fixture.client(client).create_layer(None, Layer::Top, "");
+    let surface = layer.surface.clone();
+    layer.set_configure_props(LayerConfigureProps {
+        anchor: Some(Anchor::Left | Anchor::Right | Anchor::Top | Anchor::Bottom),
+        ..Default::default()
+    });
+    layer.commit();
+    fixture.roundtrip(client);
+    let layer = fixture.client(client).layer(&surface);
+    layer.attach_new_buffer();
+    layer.set_size(800, 600);
+    layer.ack_last_and_commit();
+    fixture.double_roundtrip(client);
+
+    map(&mut fixture, client, "overlay-local-one");
+    map(&mut fixture, client, "overlay-local-two");
+    act(&mut fixture, Action::OpenOverlay);
+    assert_eq!(
+        focused_app(&mut fixture).as_deref(),
+        Some("overlay-local-two")
+    );
+
+    let window = hit_point(&mut fixture, 1, "overlay-local-one");
+    pointer_move(&mut fixture, client, window);
+    pointer_button(&mut fixture, client, Pressed);
+    pointer_button(&mut fixture, client, Released);
+    assert_eq!(
+        focused_app(&mut fixture).as_deref(),
+        Some("overlay-local-one")
+    );
+}

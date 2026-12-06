@@ -162,10 +162,16 @@ impl<W: LayoutElement> Layout<W> {
                     let idx = match target {
                         AddWindowTarget::Output(output) => monitors
                             .iter()
-                            .position(|monitor| &monitor.output == *output)
-                            .unwrap(),
-                        _ => *active_monitor_idx,
-                    };
+                            .position(|monitor| &monitor.output == *output),
+                        AddWindowTarget::Workspace(id) => {
+                            monitors.iter().position(|monitor| monitor.has_ws(*id))
+                        }
+                        AddWindowTarget::NextTo(parent) => monitors
+                            .iter()
+                            .position(|monitor| monitor.has_window(parent)),
+                        AddWindowTarget::Auto => None,
+                    }
+                    .unwrap_or(*active_monitor_idx);
                     (idx, false)
                 })
             }
