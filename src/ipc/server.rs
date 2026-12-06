@@ -17,8 +17,8 @@ use futures_util::{select_biased, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, Fu
 use niri_config::OutputName;
 use niri_ipc::state::{EventStreamState, EventStreamStatePart as _};
 use niri_ipc::{
-    Action, Event, KeyboardLayouts, OutputConfigChanged, Overview, Reply, Request, Response,
-    Timestamp, WindowLayout, Workspace,
+    Action, Event, KeyboardLayouts, OutputConfigChanged, Overlay, Overview, Reply, Request,
+    Response, Timestamp, WindowLayout, Workspace,
 };
 use smithay::backend::input::InputTime;
 use smithay::desktop::layer_map_for_output;
@@ -34,7 +34,6 @@ use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
 use crate::backend::IpcOutputMap;
 use crate::handlers::image_copy_capture::{source_mapped_id, source_output};
 use crate::input::pick_window_grab::PickWindowGrab;
-use crate::layout::workspace::WorkspaceId;
 use crate::niri::State;
 use crate::utils::{version, with_toplevel_role};
 use crate::window::Mapped;
@@ -112,6 +111,23 @@ impl IpcServer {
             event_streams: Rc::new(RefCell::new(Vec::new())),
             event_stream_state: Rc::new(RefCell::new(EventStreamState::default())),
         })
+    }
+
+    fn refresh_overlay(&self, is_open: bool) {
+        let mut state = self.event_stream_state.borrow_mut();
+        if let Some(event) = crate::overlay::overlay_event(&mut state.overlay, is_open) {
+            self.send_event(event);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscribe_for_test(&self) -> (Vec<Event>, Receiver<Event>) {
+        let (events, received) = async_channel::bounded(EVENT_STREAM_BUFFER_SIZE);
+        let (disconnect, _) = async_channel::bounded(1);
+        self.event_streams
+            .borrow_mut()
+            .push(EventStreamSender { events, disconnect });
+        (self.event_stream_state.borrow().replicate(), received)
     }
 
     fn send_event(&self, event: Event) {
@@ -449,6 +465,10 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
             Response::FocusedOutput(output)
         }
         Request::EventStream => Response::Handled,
+        Request::OverlayState => {
+            let open = ctx.event_stream_state.borrow().overlay.is_open;
+            Response::OverlayState(Overlay { open })
+        }
         Request::OverviewState => {
             let state = ctx.event_stream_state.borrow();
             let is_open = state.overview.is_open;
@@ -518,7 +538,8 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
 
 fn make_ipc_window(
     mapped: &Mapped,
-    workspace_id: Option<WorkspaceId>,
+    workspace_id: Option<u64>,
+    is_in_overlay: bool,
     layout: WindowLayout,
 ) -> niri_ipc::Window {
     with_toplevel_role(mapped.toplevel(), |role| niri_ipc::Window {
@@ -526,9 +547,10 @@ fn make_ipc_window(
         title: role.title.clone(),
         app_id: role.app_id.clone(),
         pid: mapped.credentials().map(|c| c.pid),
-        workspace_id: workspace_id.map(|id| id.get()),
+        workspace_id,
         is_focused: mapped.is_focused(),
         is_floating: mapped.is_floating(),
+        is_in_overlay,
         is_urgent: mapped.is_urgent(),
         layout,
         focus_timestamp: mapped.get_focus_timestamp().map(Timestamp::from),
@@ -588,6 +610,9 @@ impl State {
         self.ipc_refresh_workspaces();
         self.ipc_refresh_windows();
         self.ipc_refresh_overview();
+        if let Some(server) = &self.niri.ipc_server {
+            server.refresh_overlay(self.niri.layout.is_overlay_open());
+        }
     }
 
     fn ipc_refresh_workspaces(&mut self) {
@@ -602,7 +627,7 @@ impl State {
 
         let mut events = Vec::new();
         let layout = &self.niri.layout;
-        let focused_ws_id = layout.active_workspace().map(|ws| ws.id().get());
+        let focused_ws_id = layout.active_normal_workspace().map(|ws| ws.id().get());
 
         // Check for workspace changes.
         let mut seen = HashSet::new();
@@ -710,27 +735,29 @@ impl State {
         layout.with_windows(|mapped, _, ws_id, window_layout| {
             let id = mapped.id().get();
             seen.insert(id);
+            let workspace_id = ws_id.map(|id| id.get());
+            let is_in_overlay = workspace_id.is_none() && layout.is_overlay_window(&mapped.window);
 
             if mapped.is_focused() {
                 focused_id = Some(id);
             }
 
             let Some(ipc_win) = state.windows.get(&id) else {
-                let window = make_ipc_window(mapped, ws_id, window_layout);
+                let window = make_ipc_window(mapped, workspace_id, is_in_overlay, window_layout);
                 events.push(Event::WindowOpenedOrChanged { window });
                 return;
             };
 
-            let workspace_id = ws_id.map(|id| id.get());
-            let mut changed =
-                ipc_win.workspace_id != workspace_id || ipc_win.is_floating != mapped.is_floating();
+            let mut changed = ipc_win.workspace_id != workspace_id
+                || ipc_win.is_floating != mapped.is_floating()
+                || ipc_win.is_in_overlay != is_in_overlay;
 
             changed |= with_toplevel_role(mapped.toplevel(), |role| {
                 ipc_win.title != role.title || ipc_win.app_id != role.app_id
             });
 
             if changed {
-                let window = make_ipc_window(mapped, ws_id, window_layout);
+                let window = make_ipc_window(mapped, workspace_id, is_in_overlay, window_layout);
                 events.push(Event::WindowOpenedOrChanged { window });
                 return;
             }
@@ -1028,5 +1055,48 @@ impl State {
         let event = Event::ScreenshotCaptured { path };
         state.apply(event.clone());
         server.send_event(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_request_and_events_track_visibility_changes() {
+        let event_loop: calloop::EventLoop<'_, State> = calloop::EventLoop::try_new().unwrap();
+        let handle = event_loop.handle();
+        let (executor, scheduler) = calloop::futures::executor().unwrap();
+        handle.insert_source(executor, |(), _, _| {}).unwrap();
+        let server = IpcServer::start(&handle, None).unwrap();
+        let ctx = ClientCtx {
+            event_loop: handle,
+            scheduler,
+            ipc_outputs: Default::default(),
+            event_streams: server.event_streams.clone(),
+            event_stream_state: server.event_stream_state.clone(),
+        };
+        let (_, received) = server.subscribe_for_test();
+
+        let mut replica = EventStreamState::default();
+        for open in [false, true, true, false] {
+            server.refresh_overlay(open);
+            let response = process(&ctx, Request::OverlayState)
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(response, Response::OverlayState(Overlay { open: value }) if open == value)
+            );
+            if replica.overlay.is_open != open {
+                let event = received.try_recv().unwrap();
+                assert!(
+                    matches!(event, Event::OverlayOpenedOrClosed { is_open } if is_open == open)
+                );
+                assert!(replica.apply(event).is_none());
+            }
+            assert!(received.is_empty());
+            assert_eq!(replica.overlay.is_open, open);
+        }
     }
 }

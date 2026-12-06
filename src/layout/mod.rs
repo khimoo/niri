@@ -32,7 +32,6 @@
 //! don't want an unassuming workspace to end up on it.
 
 use std::collections::HashMap;
-use std::mem;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -81,6 +80,7 @@ pub mod focus_ring;
 pub mod insert_hint_element;
 pub mod monitor;
 pub mod opening_window;
+mod overlay;
 pub mod scrolling;
 pub mod shadow;
 pub mod tab_indicator;
@@ -368,6 +368,7 @@ pub struct Layout<W: LayoutElement> {
     /// This is a boolean flag that controls things like where input goes to. The actual animation
     /// is controlled by overview_progress.
     overview_open: bool,
+    overlay_open: bool,
     /// The overview zoom progress.
     overview_progress: Option<OverviewProgress>,
     /// Configurable properties of the layout.
@@ -389,6 +390,7 @@ enum MonitorSet<W: LayoutElement> {
     NoOutputs {
         /// The workspaces.
         workspaces: Vec<Workspace<W>>,
+        overlay: Box<Workspace<W>>,
     },
 }
 
@@ -398,6 +400,7 @@ pub struct Options {
     pub animations: niri_config::Animations,
     pub gestures: niri_config::Gestures,
     pub overview: niri_config::Overview,
+    pub overlay: niri_config::Overlay,
     pub blur: niri_config::Blur,
     // Debug flags.
     pub disable_resize_throttling: bool,
@@ -667,6 +670,7 @@ impl Options {
             animations: config.animations.clone(),
             gestures: config.gestures,
             overview: config.overview,
+            overlay: config.overlay.clone(),
             blur: config.blur,
             disable_resize_throttling: config.debug.disable_resize_throttling,
             disable_transactions: config.debug.disable_transactions,
@@ -717,8 +721,13 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn with_options(clock: Clock, options: Options) -> Self {
+        let options = Rc::new(options);
+        let overlay = Box::new(Workspace::new_no_outputs(clock.clone(), options.clone()));
         Self {
-            monitor_set: MonitorSet::NoOutputs { workspaces: vec![] },
+            monitor_set: MonitorSet::NoOutputs {
+                workspaces: vec![],
+                overlay,
+            },
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
@@ -726,8 +735,9 @@ impl<W: LayoutElement> Layout<W> {
             clock,
             update_render_elements_time: Duration::ZERO,
             overview_open: false,
+            overlay_open: false,
             overview_progress: None,
-            options: Rc::new(options),
+            options,
         }
     }
 
@@ -742,8 +752,12 @@ impl<W: LayoutElement> Layout<W> {
             })
             .collect();
 
+        let overlay = Box::new(Workspace::new_no_outputs(clock.clone(), opts.clone()));
         Self {
-            monitor_set: MonitorSet::NoOutputs { workspaces },
+            monitor_set: MonitorSet::NoOutputs {
+                workspaces,
+                overlay,
+            },
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
@@ -751,13 +765,14 @@ impl<W: LayoutElement> Layout<W> {
             clock,
             update_render_elements_time: Duration::ZERO,
             overview_open: false,
+            overlay_open: false,
             overview_progress: None,
             options: opts,
         }
     }
 
     pub fn add_output(&mut self, output: Output, layout_config: Option<LayoutPart>) {
-        self.monitor_set = match mem::take(&mut self.monitor_set) {
+        self.monitor_set = match self.take_monitor_set() {
             MonitorSet::Normal {
                 mut monitors,
                 primary_idx,
@@ -851,7 +866,10 @@ impl<W: LayoutElement> Layout<W> {
                     active_monitor_idx,
                 }
             }
-            MonitorSet::NoOutputs { workspaces } => {
+            MonitorSet::NoOutputs {
+                workspaces,
+                overlay,
+            } => {
                 let ws_id_to_activate = self.last_active_workspace_id.remove(&output.name());
 
                 let mut monitor = Monitor::new(
@@ -865,17 +883,19 @@ impl<W: LayoutElement> Layout<W> {
                 monitor.overview_open = self.overview_open;
                 monitor.set_overview_progress(self.overview_progress.as_ref());
 
+                monitor.restore_overlay(*overlay);
                 MonitorSet::Normal {
                     monitors: vec![monitor],
                     primary_idx: 0,
                     active_monitor_idx: 0,
                 }
             }
-        }
+        };
+        self.sync_overlay_mirrors();
     }
 
     pub fn remove_output(&mut self, output: &Output) {
-        self.monitor_set = match mem::take(&mut self.monitor_set) {
+        self.monitor_set = match self.take_monitor_set() {
             MonitorSet::Normal {
                 mut monitors,
                 mut primary_idx,
@@ -885,13 +905,14 @@ impl<W: LayoutElement> Layout<W> {
                     .iter()
                     .position(|mon| &mon.output == output)
                     .expect("trying to remove non-existing output");
-                let monitor = monitors.remove(idx);
+                let mut monitor = monitors.remove(idx);
 
                 self.last_active_workspace_id.insert(
                     monitor.output_name().clone(),
                     monitor.workspaces[monitor.active_workspace_idx].id(),
                 );
 
+                let mut overlay = monitor.take_overlay();
                 let mut workspaces = monitor.into_workspaces();
 
                 if monitors.is_empty() {
@@ -902,7 +923,12 @@ impl<W: LayoutElement> Layout<W> {
                         ws.update_config(self.options.clone());
                     }
 
-                    MonitorSet::NoOutputs { workspaces }
+                    overlay.set_output(None);
+                    overlay.update_config(self.options.clone());
+                    MonitorSet::NoOutputs {
+                        workspaces,
+                        overlay: Box::new(overlay),
+                    }
                 } else {
                     if primary_idx >= idx {
                         // Update primary_idx to either still point at the same monitor, or at some
@@ -915,6 +941,8 @@ impl<W: LayoutElement> Layout<W> {
                         // been removed.
                         active_monitor_idx = active_monitor_idx.saturating_sub(1);
                     }
+
+                    monitors[primary_idx].merge_overlay(overlay);
 
                     for target_idx in 0..monitors.len() {
                         let target_workspaces = workspaces
@@ -978,6 +1006,19 @@ impl<W: LayoutElement> Layout<W> {
         is_floating: bool,
         activate: ActivateWindow,
     ) -> Option<&Output> {
+        if let Some(placement) = self.overlay_target(&window, &target) {
+            return self.add_overlay_window(
+                window,
+                target,
+                placement,
+                (width, height),
+                is_full_width,
+                is_floating,
+                activate,
+            );
+        }
+        self.set_overlay_open(false);
+
         let scrolling_height = height.map(SizeChange::from);
         let id = window.id().clone();
 
@@ -1073,7 +1114,7 @@ impl<W: LayoutElement> Layout<W> {
 
                 Some(&mon.output)
             }
-            MonitorSet::NoOutputs { workspaces } => {
+            MonitorSet::NoOutputs { workspaces, .. } => {
                 let (ws_idx, target) = match target {
                     AddWindowTarget::Auto => {
                         if workspaces.is_empty() {
@@ -1193,6 +1234,9 @@ impl<W: LayoutElement> Layout<W> {
         match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
+                    if mon.overlay.has_window(window) {
+                        return Some(mon.overlay.remove_tile(window, transaction));
+                    }
                     for (idx, ws) in mon.workspaces.iter_mut().enumerate() {
                         if ws.has_window(window) {
                             let removed = ws.remove_tile(window, transaction);
@@ -1226,7 +1270,13 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
             }
-            MonitorSet::NoOutputs { workspaces, .. } => {
+            MonitorSet::NoOutputs {
+                workspaces,
+                overlay,
+            } => {
+                if overlay.has_window(window) {
+                    return Some(overlay.remove_tile(window, transaction));
+                }
                 for (idx, ws) in workspaces.iter_mut().enumerate() {
                     if ws.has_window(window) {
                         let removed = ws.remove_tile(window, transaction);
@@ -1246,7 +1296,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn descendants_added(&mut self, id: &W::Id) -> bool {
-        for ws in self.workspaces_mut() {
+        for ws in self.all_workspaces_mut() {
             if ws.descendants_added(id) {
                 return true;
             }
@@ -1268,25 +1318,8 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        match &mut self.monitor_set {
-            MonitorSet::Normal { monitors, .. } => {
-                for mon in monitors {
-                    for ws in &mut mon.workspaces {
-                        if ws.has_window(window) {
-                            ws.update_window(window, serial);
-                            return;
-                        }
-                    }
-                }
-            }
-            MonitorSet::NoOutputs { workspaces, .. } => {
-                for ws in workspaces {
-                    if ws.has_window(window) {
-                        ws.update_window(window, serial);
-                        return;
-                    }
-                }
-            }
+        if let Some(ws) = self.all_workspaces_mut().find(|ws| ws.has_window(window)) {
+            ws.update_window(window, serial);
         }
     }
 
@@ -1300,7 +1333,7 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
             }
-            MonitorSet::NoOutputs { workspaces } => {
+            MonitorSet::NoOutputs { workspaces, .. } => {
                 if let Some((index, workspace)) =
                     workspaces.iter().enumerate().find(|(_, w)| w.id() == id)
                 {
@@ -1327,7 +1360,7 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
             }
-            MonitorSet::NoOutputs { workspaces } => {
+            MonitorSet::NoOutputs { workspaces, .. } => {
                 if let Some((index, workspace)) = workspaces.iter().enumerate().find(|(_, w)| {
                     w.name
                         .as_ref()
@@ -1382,7 +1415,7 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
             }
-            MonitorSet::NoOutputs { workspaces } => {
+            MonitorSet::NoOutputs { workspaces, .. } => {
                 for (idx, ws) in workspaces.iter_mut().enumerate() {
                     if ws.id() == id {
                         ws.unname();
@@ -1409,15 +1442,18 @@ impl<W: LayoutElement> Layout<W> {
         match &self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
-                    for ws in &mon.workspaces {
+                    for ws in mon.all_workspaces() {
                         if let Some(window) = ws.find_wl_surface(wl_surface) {
                             return Some((window, Some(&mon.output)));
                         }
                     }
                 }
             }
-            MonitorSet::NoOutputs { workspaces } => {
-                for ws in workspaces {
+            MonitorSet::NoOutputs {
+                workspaces,
+                overlay,
+            } => {
+                for ws in workspaces.iter().chain([overlay.as_ref()]) {
                     if let Some(window) = ws.find_wl_surface(wl_surface) {
                         return Some((window, None));
                     }
@@ -1441,15 +1477,22 @@ impl<W: LayoutElement> Layout<W> {
         match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
-                    for ws in &mut mon.workspaces {
+                    for ws in mon
+                        .workspaces
+                        .iter_mut()
+                        .chain(std::iter::once(&mut mon.overlay))
+                    {
                         if let Some(window) = ws.find_wl_surface_mut(wl_surface) {
                             return Some((window, Some(&mon.output)));
                         }
                     }
                 }
             }
-            MonitorSet::NoOutputs { workspaces } => {
-                for ws in workspaces {
+            MonitorSet::NoOutputs {
+                workspaces,
+                overlay,
+            } => {
+                for ws in workspaces.iter_mut().chain([overlay.as_mut()]) {
                     if let Some(window) = ws.find_wl_surface_mut(wl_surface) {
                         return Some((window, None));
                     }
@@ -1494,7 +1537,7 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        self.workspaces()
+        self.all_workspaces()
             .find_map(|(_, _, ws)| ws.popup_target_rect(window, overflow))
             .unwrap()
     }
@@ -1518,7 +1561,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         for mon in self.monitors() {
-            for ws in &mon.workspaces {
+            for ws in mon.all_workspaces() {
                 if ws.has_window(window) {
                     return ws.scroll_amount_to_activate(window);
                 }
@@ -1545,6 +1588,10 @@ impl<W: LayoutElement> Layout<W> {
             return true;
         };
 
+        if self.is_overlay_window(window) {
+            return self.overlay_open;
+        }
+
         let (mon, ws_idx) = monitors
             .iter()
             .find_map(|mon| {
@@ -1568,6 +1615,13 @@ impl<W: LayoutElement> Layout<W> {
             if move_.tile.window().id() == window {
                 return;
             }
+        }
+
+        if self.activate_overlay_window(window, true) {
+            return;
+        }
+        if self.overlay_open && self.has_window(window) {
+            self.set_overlay_open(false);
         }
 
         let MonitorSet::Normal {
@@ -1604,6 +1658,13 @@ impl<W: LayoutElement> Layout<W> {
             if move_.tile.window().id() == window {
                 return;
             }
+        }
+
+        if self.activate_overlay_window(window, false) {
+            return;
+        }
+        if self.overlay_open && self.has_window(window) {
+            self.set_overlay_open(false);
         }
 
         let MonitorSet::Normal {
@@ -1659,7 +1720,11 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         let mon = &monitors[*active_monitor_idx];
-        Some(&mon.workspaces[mon.active_workspace_idx])
+        Some(if self.overlay_open {
+            &mon.overlay
+        } else {
+            mon.active_workspace_ref()
+        })
     }
 
     pub fn active_workspace_mut(&mut self) -> Option<&mut Workspace<W>> {
@@ -1673,7 +1738,11 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         let mon = &mut monitors[*active_monitor_idx];
-        Some(&mut mon.workspaces[mon.active_workspace_idx])
+        Some(if self.overlay_open {
+            &mut mon.overlay
+        } else {
+            mon.active_workspace()
+        })
     }
 
     pub fn windows_for_output(&self, output: &Output) -> impl Iterator<Item = &W> + '_ {
@@ -1690,7 +1759,7 @@ impl<W: LayoutElement> Layout<W> {
             .into_iter();
 
         let mon = monitors.iter().find(|mon| &mon.output == output).unwrap();
-        let mon_windows = mon.workspaces.iter().flat_map(|ws| ws.windows());
+        let mon_windows = mon.all_workspaces().flat_map(|ws| ws.windows());
 
         moving_window.chain(mon_windows)
     }
@@ -1712,7 +1781,7 @@ impl<W: LayoutElement> Layout<W> {
             .iter_mut()
             .find(|mon| &mon.output == output)
             .unwrap();
-        let mon_windows = mon.workspaces.iter_mut().flat_map(|ws| ws.windows_mut());
+        let mon_windows = mon.all_workspaces_mut().flat_map(|ws| ws.windows_mut());
 
         moving_window.chain(mon_windows)
     }
@@ -1727,22 +1796,11 @@ impl<W: LayoutElement> Layout<W> {
             f(move_.tile.window(), Some(&move_.output), None, layout);
         }
 
-        match &self.monitor_set {
-            MonitorSet::Normal { monitors, .. } => {
-                for mon in monitors {
-                    for ws in &mon.workspaces {
-                        for (tile, layout) in ws.tiles_with_ipc_layouts() {
-                            f(tile.window(), Some(&mon.output), Some(ws.id()), layout);
-                        }
-                    }
-                }
-            }
-            MonitorSet::NoOutputs { workspaces } => {
-                for ws in workspaces {
-                    for (tile, layout) in ws.tiles_with_ipc_layouts() {
-                        f(tile.window(), None, Some(ws.id()), layout);
-                    }
-                }
+        for (monitor, overlay, workspace) in self.all_workspaces() {
+            let output = monitor.map(|monitor| &monitor.output);
+            let workspace_id = (!overlay).then(|| workspace.id());
+            for (tile, layout) in workspace.tiles_with_ipc_layouts() {
+                f(tile.window(), output, workspace_id, layout);
             }
         }
     }
@@ -1755,15 +1813,22 @@ impl<W: LayoutElement> Layout<W> {
         match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
-                    for ws in &mut mon.workspaces {
+                    for ws in mon
+                        .workspaces
+                        .iter_mut()
+                        .chain(std::iter::once(&mut mon.overlay))
+                    {
                         for win in ws.windows_mut() {
                             f(win, Some(&mon.output));
                         }
                     }
                 }
             }
-            MonitorSet::NoOutputs { workspaces } => {
-                for ws in workspaces {
+            MonitorSet::NoOutputs {
+                workspaces,
+                overlay,
+            } => {
+                for ws in workspaces.iter_mut().chain([overlay.as_mut()]) {
                     for win in ws.windows_mut() {
                         f(win, None);
                     }
@@ -1912,6 +1977,10 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_down_or_to_workspace_down(&mut self) {
+        if self.overlay_open {
+            self.move_down(true);
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -1919,6 +1988,10 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_up_or_to_workspace_up(&mut self) {
+        if self.overlay_open {
+            self.move_up(true);
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -1934,7 +2007,7 @@ impl<W: LayoutElement> Layout<W> {
 
         let workspace = if let Some(window) = window {
             Some(
-                self.workspaces_mut()
+                self.all_workspaces_mut()
                     .find(|ws| ws.has_window(window))
                     .unwrap(),
             )
@@ -1957,7 +2030,7 @@ impl<W: LayoutElement> Layout<W> {
 
         let workspace = if let Some(window) = window {
             Some(
-                self.workspaces_mut()
+                self.all_workspaces_mut()
                     .find(|ws| ws.has_window(window))
                     .unwrap(),
             )
@@ -2114,6 +2187,10 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_window_or_workspace_down(&mut self) {
+        if self.overlay_open {
+            self.focus_down();
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2121,6 +2198,10 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_window_or_workspace_up(&mut self) {
+        if self.overlay_open {
+            self.focus_up();
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2156,6 +2237,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_to_workspace_up(&mut self, focus: bool) {
+        if self.overlay_open {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2168,6 +2252,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_to_workspace_down(&mut self, focus: bool) {
+        if self.overlay_open {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2185,6 +2272,9 @@ impl<W: LayoutElement> Layout<W> {
         idx: usize,
         activate: ActivateWindow,
     ) {
+        if self.overlay_open || window.is_some_and(|window| self.is_overlay_window(window)) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -2220,6 +2310,9 @@ impl<W: LayoutElement> Layout<W> {
         below: bool,
         focus: bool,
     ) {
+        if self.overlay_open {
+            return;
+        }
         let Some((output, idx)) = self.add_workspace_for_move(reference, below) else {
             return;
         };
@@ -2250,6 +2343,9 @@ impl<W: LayoutElement> Layout<W> {
         below: bool,
         focus: bool,
     ) {
+        if self.overlay_open {
+            return;
+        }
         let Some((output, idx)) = self.add_workspace_for_move(reference, below) else {
             return;
         };
@@ -2310,6 +2406,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_workspace_up(&mut self, activate: bool) {
+        if self.overlay_open {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2317,6 +2416,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_workspace_down(&mut self, activate: bool) {
+        if self.overlay_open {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2324,6 +2426,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_workspace(&mut self, idx: usize, activate: bool) {
+        if self.overlay_open {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2331,6 +2436,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn switch_workspace_up(&mut self) {
+        self.set_overlay_open(false);
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2338,6 +2444,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn switch_workspace_down(&mut self) {
+        self.set_overlay_open(false);
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2345,6 +2452,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn switch_workspace(&mut self, idx: usize) {
+        self.set_overlay_open(false);
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2352,6 +2460,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn switch_workspace_auto_back_and_forth(&mut self, idx: usize) {
+        self.set_overlay_open(false);
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2359,6 +2468,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn switch_workspace_previous(&mut self) {
+        self.set_overlay_open(false);
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2415,7 +2525,11 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(id) = id {
-            Some(self.workspaces_mut().find(|ws| ws.has_window(id)).unwrap())
+            Some(
+                self.all_workspaces_mut()
+                    .find(|ws| ws.has_window(id))
+                    .unwrap(),
+            )
         } else {
             self.active_workspace_mut()
         };
@@ -2439,7 +2553,9 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn focus_with_output(&self) -> Option<(&W, &Output)> {
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
-            return Some((move_.tile.window(), &move_.output));
+            if !self.overlay_open {
+                return Some((move_.tile.window(), &move_.output));
+            }
         }
 
         let MonitorSet::Normal {
@@ -2508,9 +2624,10 @@ impl<W: LayoutElement> Layout<W> {
         output: &Output,
         pos_within_output: Point<f64, Logical>,
     ) -> Option<&Workspace<W>> {
-        if self
-            .interactive_moved_window_under(output, pos_within_output)
-            .is_some()
+        if !self.overlay_open
+            && self
+                .interactive_moved_window_under(output, pos_within_output)
+                .is_some()
         {
             return None;
         }
@@ -2533,6 +2650,16 @@ impl<W: LayoutElement> Layout<W> {
         use std::collections::HashSet;
 
         use approx::assert_abs_diff_eq;
+
+        assert!(!(self.overlay_open && self.overview_open));
+        let mut seen_windows = Vec::new();
+        for (_, window) in self.windows() {
+            assert!(
+                !seen_windows.contains(&window.id()),
+                "window id must be unique"
+            );
+            seen_windows.push(window.id());
+        }
 
         let zoom = self.overview_zoom();
 
@@ -2614,7 +2741,16 @@ impl<W: LayoutElement> Layout<W> {
                 primary_idx,
                 active_monitor_idx,
             } => (monitors, primary_idx, active_monitor_idx),
-            MonitorSet::NoOutputs { workspaces } => {
+            MonitorSet::NoOutputs {
+                workspaces,
+                overlay,
+            } => {
+                assert!(overlay.current_output().is_none());
+                assert_eq!(overlay.clock, self.clock);
+                assert_eq!(overlay.base_options, self.options);
+                assert!(overlay.name.is_none());
+                overlay.verify_invariants(move_win_id.as_ref());
+                seen_workspace_id.insert(overlay.id());
                 for workspace in workspaces {
                     assert!(
                         workspace.has_windows_or_name(),
@@ -2668,6 +2804,9 @@ impl<W: LayoutElement> Layout<W> {
                 monitor.overview_progress_value()
             );
 
+            assert_eq!(monitor.overlay_open, self.overlay_open);
+            assert_eq!(monitor.overlay.current_output(), Some(&monitor.output));
+            assert!(monitor.overlay.name.is_none());
             monitor.verify_invariants();
 
             for workspace in &monitor.workspaces {
@@ -2686,7 +2825,7 @@ impl<W: LayoutElement> Layout<W> {
                 );
             }
 
-            for workspace in &monitor.workspaces {
+            for workspace in monitor.all_workspaces() {
                 assert!(
                     seen_workspace_id.insert(workspace.id()),
                     "workspace id must be unique"
@@ -2752,9 +2891,12 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let is_overview_open = self.overview_open;
+        self.advance_overlay_dnd(dnd_scroll.as_ref());
 
         // Scroll the view if needed.
-        if let Some((output, pos_within_output, is_scrolling)) = dnd_scroll {
+        if let Some((output, pos_within_output, is_scrolling)) =
+            dnd_scroll.filter(|_| !self.overlay_open)
+        {
             if let Some(mon) = self.monitor_for_output_mut(&output) {
                 let mut scrolled = false;
 
@@ -2859,8 +3001,11 @@ impl<W: LayoutElement> Layout<W> {
                     mon.advance_animations();
                 }
             }
-            MonitorSet::NoOutputs { workspaces, .. } => {
-                for ws in workspaces {
+            MonitorSet::NoOutputs {
+                workspaces,
+                overlay,
+            } => {
+                for ws in workspaces.iter_mut().chain([overlay.as_mut()]) {
                     ws.advance_animations();
                 }
             }
@@ -2906,6 +3051,9 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        if let MonitorSet::NoOutputs { overlay, .. } = &self.monitor_set {
+            return output.is_none() && overlay.are_animations_ongoing();
+        }
         false
     }
 
@@ -2942,6 +3090,9 @@ impl<W: LayoutElement> Layout<W> {
             ..
         } = &mut self.monitor_set
         else {
+            if let MonitorSet::NoOutputs { overlay, .. } = &mut self.monitor_set {
+                overlay.update_render_elements(false, RenderLayer::Normal);
+            }
             if output.is_some() {
                 error!("update_render_elements called with no monitors but Some output");
             }
@@ -2970,8 +3121,11 @@ impl<W: LayoutElement> Layout<W> {
                     mon.update_shaders();
                 }
             }
-            MonitorSet::NoOutputs { workspaces, .. } => {
-                for ws in workspaces {
+            MonitorSet::NoOutputs {
+                workspaces,
+                overlay,
+            } => {
+                for ws in workspaces.iter_mut().chain([overlay.as_mut()]) {
                     ws.update_shaders();
                 }
             }
@@ -3080,7 +3234,7 @@ impl<W: LayoutElement> Layout<W> {
                 );
                 mon.insert_workspace(ws, 0, false);
             }
-            MonitorSet::NoOutputs { workspaces } => {
+            MonitorSet::NoOutputs { workspaces, .. } => {
                 let ws =
                     Workspace::new_with_config_no_outputs(Some(ws_config.clone()), clock, options);
                 workspaces.insert(0, ws);
@@ -3119,8 +3273,11 @@ impl<W: LayoutElement> Layout<W> {
                     mon.update_config(options.clone());
                 }
             }
-            MonitorSet::NoOutputs { workspaces } => {
-                for ws in workspaces {
+            MonitorSet::NoOutputs {
+                workspaces,
+                overlay,
+            } => {
+                for ws in workspaces.iter_mut().chain([overlay.as_mut()]) {
                     ws.update_config(options.clone());
                 }
             }
@@ -3145,7 +3302,7 @@ impl<W: LayoutElement> Layout<W> {
 
         let workspace = if let Some(window) = window {
             Some(
-                self.workspaces_mut()
+                self.all_workspaces_mut()
                     .find(|ws| ws.has_window(window))
                     .unwrap(),
             )
@@ -3168,7 +3325,7 @@ impl<W: LayoutElement> Layout<W> {
 
         let workspace = if let Some(window) = window {
             Some(
-                self.workspaces_mut()
+                self.all_workspaces_mut()
                     .find(|ws| ws.has_window(window))
                     .unwrap(),
             )
@@ -3205,7 +3362,7 @@ impl<W: LayoutElement> Layout<W> {
 
         let workspace = if let Some(window) = window {
             Some(
-                self.workspaces_mut()
+                self.all_workspaces_mut()
                     .find(|ws| ws.has_window(window))
                     .unwrap(),
             )
@@ -3228,7 +3385,7 @@ impl<W: LayoutElement> Layout<W> {
 
         let workspace = if let Some(window) = window {
             Some(
-                self.workspaces_mut()
+                self.all_workspaces_mut()
                     .find(|ws| ws.has_window(window))
                     .unwrap(),
             )
@@ -3251,7 +3408,7 @@ impl<W: LayoutElement> Layout<W> {
 
         let workspace = if let Some(window) = window {
             Some(
-                self.workspaces_mut()
+                self.all_workspaces_mut()
                     .find(|ws| ws.has_window(window))
                     .unwrap(),
             )
@@ -3302,7 +3459,7 @@ impl<W: LayoutElement> Layout<W> {
                     );
 
                     // Unlock the view on the workspaces.
-                    for ws in self.workspaces_mut() {
+                    for ws in self.all_workspaces_mut() {
                         ws.dnd_scroll_gesture_end();
                     }
                 } else {
@@ -3321,7 +3478,7 @@ impl<W: LayoutElement> Layout<W> {
 
         let workspace = if let Some(window) = window {
             Some(
-                self.workspaces_mut()
+                self.all_workspaces_mut()
                     .find(|ws| ws.has_window(window))
                     .unwrap(),
             )
@@ -3347,7 +3504,7 @@ impl<W: LayoutElement> Layout<W> {
 
         let workspace = if let Some(window) = window {
             Some(
-                self.workspaces_mut()
+                self.all_workspaces_mut()
                     .find(|ws| ws.has_window(window))
                     .unwrap(),
             )
@@ -3396,7 +3553,11 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(id) = id {
-            Some(self.workspaces_mut().find(|ws| ws.has_window(id)).unwrap())
+            Some(
+                self.all_workspaces_mut()
+                    .find(|ws| ws.has_window(id))
+                    .unwrap(),
+            )
         } else {
             self.active_workspace_mut()
         };
@@ -3430,10 +3591,17 @@ impl<W: LayoutElement> Layout<W> {
         target_ws_idx: Option<usize>,
         activate: ActivateWindow,
     ) {
+        if target_ws_idx.is_some() && self.overlay_open {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
             }
+        }
+
+        if self.move_overlay_window_to_output(window, output, activate) {
+            return;
         }
 
         if let MonitorSet::Normal {
@@ -3531,6 +3699,13 @@ impl<W: LayoutElement> Layout<W> {
         target_ws_idx: Option<usize>,
         activate: bool,
     ) {
+        if target_ws_idx.is_some() && self.overlay_open {
+            return;
+        }
+        if self.move_overlay_column_to_output(output, activate) {
+            return;
+        }
+
         if let MonitorSet::Normal {
             monitors,
             active_monitor_idx,
@@ -3567,6 +3742,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_workspace_to_output(&mut self, output: &Output) -> bool {
+        if self.overlay_open {
+            return false;
+        }
         let MonitorSet::Normal {
             monitors,
             active_monitor_idx,
@@ -3587,6 +3765,9 @@ impl<W: LayoutElement> Layout<W> {
         old_output: Option<Output>,
         new_output: &Output,
     ) -> bool {
+        if self.overlay_open {
+            return false;
+        }
         let MonitorSet::Normal {
             monitors,
             active_monitor_idx,
@@ -3662,7 +3843,7 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        for ws in self.workspaces_mut() {
+        for ws in self.all_workspaces_mut() {
             if ws.has_window(id) {
                 ws.set_fullscreen(id, is_fullscreen);
                 return;
@@ -3677,7 +3858,7 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        for ws in self.workspaces_mut() {
+        for ws in self.all_workspaces_mut() {
             if ws.has_window(id) {
                 ws.toggle_fullscreen(id);
                 return;
@@ -3694,7 +3875,7 @@ impl<W: LayoutElement> Layout<W> {
 
         if window.pending_sizing_mode().is_fullscreen() {
             // Remove the real fullscreen.
-            for ws in self.workspaces_mut() {
+            for ws in self.all_workspaces_mut() {
                 if ws.has_window(id) {
                     ws.set_fullscreen(id, false);
                     break;
@@ -3714,7 +3895,7 @@ impl<W: LayoutElement> Layout<W> {
         let (_, window) = self.windows().find(|(_, win)| win.id() == id).unwrap();
         if window.pending_sizing_mode().is_fullscreen() {
             // Remove the real fullscreen.
-            for ws in self.workspaces_mut() {
+            for ws in self.all_workspaces_mut() {
                 if ws.has_window(id) {
                     ws.set_fullscreen(id, false);
                     break;
@@ -3737,7 +3918,7 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        for ws in self.workspaces_mut() {
+        for ws in self.all_workspaces_mut() {
             if ws.has_window(id) {
                 ws.set_maximized(id, maximize);
                 return;
@@ -3752,7 +3933,7 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        for ws in self.workspaces_mut() {
+        for ws in self.all_workspaces_mut() {
             if ws.has_window(id) {
                 ws.toggle_maximized(id);
                 return;
@@ -3893,6 +4074,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn overview_gesture_begin(&mut self) {
+        self.set_overlay_open(false);
         self.overview_open = true;
 
         let value = self.overview_progress.take().map_or(0., |p| p.value());
@@ -3969,7 +4151,7 @@ impl<W: LayoutElement> Layout<W> {
         output: &Output,
         start_pos_within_output: Point<f64, Logical>,
     ) -> bool {
-        if self.interactive_move.is_some() {
+        if self.interactive_move.is_some() || self.is_overlay_window(&window_id) {
             return false;
         }
 
@@ -4558,23 +4740,8 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn interactive_resize_begin(&mut self, window: W::Id, edges: ResizeEdge) -> bool {
-        match &mut self.monitor_set {
-            MonitorSet::Normal { monitors, .. } => {
-                for mon in monitors {
-                    for ws in &mut mon.workspaces {
-                        if ws.has_window(&window) {
-                            return ws.interactive_resize_begin(window, edges);
-                        }
-                    }
-                }
-            }
-            MonitorSet::NoOutputs { workspaces, .. } => {
-                for ws in workspaces {
-                    if ws.has_window(&window) {
-                        return ws.interactive_resize_begin(window, edges);
-                    }
-                }
-            }
+        if let Some(ws) = self.all_workspaces_mut().find(|ws| ws.has_window(&window)) {
+            return ws.interactive_resize_begin(window, edges);
         }
 
         false
@@ -4591,23 +4758,8 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        match &mut self.monitor_set {
-            MonitorSet::Normal { monitors, .. } => {
-                for mon in monitors {
-                    for ws in &mut mon.workspaces {
-                        if ws.has_window(window) {
-                            return ws.interactive_resize_update(window, delta);
-                        }
-                    }
-                }
-            }
-            MonitorSet::NoOutputs { workspaces, .. } => {
-                for ws in workspaces {
-                    if ws.has_window(window) {
-                        return ws.interactive_resize_update(window, delta);
-                    }
-                }
-            }
+        if let Some(ws) = self.all_workspaces_mut().find(|ws| ws.has_window(window)) {
+            return ws.interactive_resize_update(window, delta);
         }
 
         false
@@ -4620,29 +4772,15 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        match &mut self.monitor_set {
-            MonitorSet::Normal { monitors, .. } => {
-                for mon in monitors {
-                    for ws in &mut mon.workspaces {
-                        if ws.has_window(window) {
-                            ws.interactive_resize_end(Some(window));
-                            return;
-                        }
-                    }
-                }
-            }
-            MonitorSet::NoOutputs { workspaces, .. } => {
-                for ws in workspaces {
-                    if ws.has_window(window) {
-                        ws.interactive_resize_end(Some(window));
-                        return;
-                    }
-                }
-            }
+        if let Some(ws) = self.all_workspaces_mut().find(|ws| ws.has_window(window)) {
+            ws.interactive_resize_end(Some(window));
         }
     }
 
     pub fn move_workspace_down(&mut self) {
+        if self.overlay_open {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -4650,6 +4788,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_workspace_up(&mut self) {
+        if self.overlay_open {
+            return;
+        }
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -4661,6 +4802,9 @@ impl<W: LayoutElement> Layout<W> {
         reference: Option<(Option<Output>, usize)>,
         new_idx: usize,
     ) {
+        if self.overlay_open {
+            return;
+        }
         let (monitor, old_idx) = if let Some((output, old_idx)) = reference {
             let monitor = if let Some(output) = output {
                 let Some(monitor) = self.monitor_for_output_mut(&output) else {
@@ -4764,6 +4908,9 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn toggle_overview(&mut self) {
         self.overview_open = !self.overview_open;
+        if self.overview_open {
+            self.set_overlay_open(false);
+        }
 
         let from = self.overview_progress.take().map_or(0., |p| p.value());
         let to = if self.overview_open { 1. } else { 0. };
@@ -4812,7 +4959,7 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        for ws in self.workspaces_mut() {
+        for ws in self.all_workspaces_mut() {
             if ws.start_open_animation(window) {
                 return;
             }
@@ -4853,6 +5000,16 @@ impl<W: LayoutElement> Layout<W> {
         match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
+                    if mon.overlay.has_window(window) {
+                        mon.overlay.store_unmap_snapshot_if_empty(
+                            renderer,
+                            xray,
+                            xray_has_blocked_out_layers,
+                            XrayPos::default(),
+                            window,
+                        );
+                        return;
+                    }
                     for (ws, geo) in mon.workspaces_with_render_geo_mut(false) {
                         if ws.has_window(window) {
                             ws.store_unmap_snapshot_if_empty(
@@ -4867,8 +5024,11 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
             }
-            MonitorSet::NoOutputs { workspaces, .. } => {
-                for ws in workspaces {
+            MonitorSet::NoOutputs {
+                workspaces,
+                overlay,
+            } => {
+                for ws in workspaces.iter_mut().chain([overlay.as_mut()]) {
                     if ws.has_window(window) {
                         ws.store_unmap_snapshot_if_empty(
                             renderer,
@@ -4892,25 +5052,8 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        match &mut self.monitor_set {
-            MonitorSet::Normal { monitors, .. } => {
-                for mon in monitors {
-                    for ws in &mut mon.workspaces {
-                        if ws.has_window(window) {
-                            ws.clear_unmap_snapshot(window);
-                            return;
-                        }
-                    }
-                }
-            }
-            MonitorSet::NoOutputs { workspaces, .. } => {
-                for ws in workspaces {
-                    if ws.has_window(window) {
-                        ws.clear_unmap_snapshot(window);
-                        return;
-                    }
-                }
-            }
+        if let Some(ws) = self.all_workspaces_mut().find(|ws| ws.has_window(window)) {
+            ws.clear_unmap_snapshot(window);
         }
     }
 
@@ -4937,7 +5080,8 @@ impl<W: LayoutElement> Layout<W> {
                 let Some(mon) = self.monitor_for_output_mut(&output) else {
                     return;
                 };
-                let Some((ws, ws_geo)) = mon.workspace_under(pointer_pos_within_output) else {
+                let Some((ws, ws_geo)) = mon.normal_workspace_under(pointer_pos_within_output)
+                else {
                     return;
                 };
                 let idx = mon.idx_of_ws(ws.id()).unwrap();
@@ -4949,25 +5093,8 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        match &mut self.monitor_set {
-            MonitorSet::Normal { monitors, .. } => {
-                for mon in monitors {
-                    for ws in &mut mon.workspaces {
-                        if ws.has_window(window) {
-                            ws.start_close_animation_for_window(renderer, window, blocker);
-                            return;
-                        }
-                    }
-                }
-            }
-            MonitorSet::NoOutputs { workspaces, .. } => {
-                for ws in workspaces {
-                    if ws.has_window(window) {
-                        ws.start_close_animation_for_window(renderer, window, blocker);
-                        return;
-                    }
-                }
-            }
+        if let Some(ws) = self.all_workspaces_mut().find(|ws| ws.has_window(window)) {
+            ws.start_close_animation_for_window(renderer, window, blocker);
         }
     }
 
@@ -5057,6 +5184,8 @@ impl<W: LayoutElement> Layout<W> {
                         mon.dnd_scroll_gesture_end();
                     }
 
+                    mon.refresh_overlay(is_active, ongoing_scrolling_dnd);
+                    let is_active = is_active && !mon.overlay_open;
                     for (ws_idx, ws) in mon.workspaces.iter_mut().enumerate() {
                         let is_focused = is_active && ws_idx == mon.active_workspace_idx;
                         ws.refresh(is_active, is_focused);
@@ -5077,8 +5206,11 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
             }
-            MonitorSet::NoOutputs { workspaces, .. } => {
-                for ws in workspaces {
+            MonitorSet::NoOutputs {
+                workspaces,
+                overlay,
+            } => {
+                for ws in workspaces.iter_mut().chain([overlay.as_mut()]) {
                     ws.refresh(false, false);
                     ws.view_offset_gesture_end(None);
                 }
@@ -5100,7 +5232,7 @@ impl<W: LayoutElement> Layout<W> {
 
                 (Some(it), None)
             }
-            MonitorSet::NoOutputs { workspaces } => {
+            MonitorSet::NoOutputs { workspaces, .. } => {
                 let it = workspaces
                     .iter()
                     .enumerate()
@@ -5124,7 +5256,7 @@ impl<W: LayoutElement> Layout<W> {
 
                 (Some(it), None)
             }
-            MonitorSet::NoOutputs { workspaces } => {
+            MonitorSet::NoOutputs { workspaces, .. } => {
                 let it = workspaces.iter_mut();
 
                 (None, Some(it))
@@ -5145,7 +5277,7 @@ impl<W: LayoutElement> Layout<W> {
             .into_iter();
 
         let rest = self
-            .workspaces()
+            .all_workspaces()
             .flat_map(|(mon, _, ws)| ws.windows().map(move |win| (mon, win)));
 
         moving_window.chain(rest)
@@ -5157,12 +5289,6 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn is_overview_open(&self) -> bool {
         self.overview_open
-    }
-}
-
-impl<W: LayoutElement> Default for MonitorSet<W> {
-    fn default() -> Self {
-        Self::NoOutputs { workspaces: vec![] }
     }
 }
 

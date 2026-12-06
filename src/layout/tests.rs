@@ -789,6 +789,12 @@ enum Op {
         window: usize,
     },
     ToggleOverview,
+    ToggleOverlay,
+    SetOverlayOpen(bool),
+    ToggleWindowOverlay,
+    AddWindowInOverlay {
+        params: TestWindowParams,
+    },
     UpdateConfig {
         #[proptest(strategy = "arbitrary_layout_part().prop_map(Box::new)")]
         layout_config: Box<niri_config::LayoutPart>,
@@ -954,6 +960,13 @@ impl Op {
                     ws_name.map(|ws_name| WorkspaceReference::Name(format!("ws{ws_name}")));
                 layout.unset_workspace_name(ws_ref);
             }
+            Op::AddWindowInOverlay { mut params } => {
+                params
+                    .rules
+                    .get_or_insert_with(Default::default)
+                    .open_in_overlay = Some(true);
+                Op::AddWindow { params }.apply(layout);
+            }
             Op::AddWindow { mut params } => {
                 if layout.has_window(&params.id) {
                     return;
@@ -1001,7 +1014,7 @@ impl Op {
                 match &mut layout.monitor_set {
                     MonitorSet::Normal { monitors, .. } => {
                         for mon in monitors {
-                            for ws in &mut mon.workspaces {
+                            for ws in mon.all_workspaces_mut() {
                                 for win in ws.windows() {
                                     if win.0.id == params.id {
                                         return;
@@ -1015,8 +1028,11 @@ impl Op {
                             }
                         }
                     }
-                    MonitorSet::NoOutputs { workspaces, .. } => {
-                        for ws in workspaces {
+                    MonitorSet::NoOutputs {
+                        workspaces,
+                        overlay,
+                    } => {
+                        for ws in workspaces.iter_mut().chain([overlay.as_mut()]) {
                             for win in ws.windows() {
                                 if win.0.id == params.id {
                                     return;
@@ -1071,7 +1087,7 @@ impl Op {
                 match &mut layout.monitor_set {
                     MonitorSet::Normal { monitors, .. } => {
                         for mon in monitors {
-                            for ws in &mut mon.workspaces {
+                            for ws in mon.all_workspaces_mut() {
                                 for win in ws.windows() {
                                     if win.0.id == params.id {
                                         return;
@@ -1088,8 +1104,11 @@ impl Op {
                             }
                         }
                     }
-                    MonitorSet::NoOutputs { workspaces, .. } => {
-                        for ws in workspaces {
+                    MonitorSet::NoOutputs {
+                        workspaces,
+                        overlay,
+                    } => {
+                        for ws in workspaces.iter_mut().chain([overlay.as_mut()]) {
                             for win in ws.windows() {
                                 if win.0.id == params.id {
                                     return;
@@ -1494,7 +1513,7 @@ impl Op {
                 match &mut layout.monitor_set {
                     MonitorSet::Normal { monitors, .. } => {
                         'outer: for mon in monitors {
-                            for ws in &mut mon.workspaces {
+                            for ws in mon.all_workspaces_mut() {
                                 for win in ws.windows() {
                                     if win.0.id == id {
                                         win.0.parent_id.set(new_parent_id);
@@ -1505,8 +1524,11 @@ impl Op {
                             }
                         }
                     }
-                    MonitorSet::NoOutputs { workspaces, .. } => {
-                        'outer: for ws in workspaces {
+                    MonitorSet::NoOutputs {
+                        workspaces,
+                        overlay,
+                    } => {
+                        'outer: for ws in workspaces.iter_mut().chain([overlay.as_mut()]) {
                             for win in ws.windows() {
                                 if win.0.id == id {
                                     win.0.parent_id.set(new_parent_id);
@@ -1552,7 +1574,7 @@ impl Op {
                 match &mut layout.monitor_set {
                     MonitorSet::Normal { monitors, .. } => {
                         'outer: for mon in monitors {
-                            for ws in &mut mon.workspaces {
+                            for ws in mon.all_workspaces_mut() {
                                 for win in ws.windows() {
                                     if win.0.id == id {
                                         if win.communicate() {
@@ -1564,8 +1586,11 @@ impl Op {
                             }
                         }
                     }
-                    MonitorSet::NoOutputs { workspaces, .. } => {
-                        'outer: for ws in workspaces {
+                    MonitorSet::NoOutputs {
+                        workspaces,
+                        overlay,
+                    } => {
+                        'outer: for ws in workspaces.iter_mut().chain([overlay.as_mut()]) {
                             for win in ws.windows() {
                                 if win.0.id == id {
                                     if win.communicate() {
@@ -1714,6 +1739,13 @@ impl Op {
             Op::InteractiveResizeEnd { window } => {
                 layout.interactive_resize_end(&window);
             }
+            Op::ToggleOverlay => {
+                layout.set_overlay_open(!layout.is_overlay_open());
+            }
+            Op::SetOverlayOpen(open) => {
+                layout.set_overlay_open(open);
+            }
+            Op::ToggleWindowOverlay => layout.toggle_window_overlay(),
             Op::ToggleOverview => {
                 layout.toggle_overview();
             }
@@ -2853,7 +2885,7 @@ fn removing_all_outputs_preserves_empty_named_workspaces() {
 
     let layout = check_ops(ops);
 
-    let MonitorSet::NoOutputs { workspaces } = layout.monitor_set else {
+    let MonitorSet::NoOutputs { workspaces, .. } = layout.monitor_set else {
         unreachable!()
     };
 

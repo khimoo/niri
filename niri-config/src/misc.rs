@@ -145,6 +145,40 @@ pub struct OverviewPart {
     pub workspace_shadow: Option<WorkspaceShadowPart>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Overlay {
+    pub backdrop_color: Color,
+    pub default_focus_app_id: Option<String>,
+    pub close_on_backdrop_click: bool,
+}
+
+impl Default for Overlay {
+    fn default() -> Self {
+        Self {
+            backdrop_color: Color::new_unpremul(10. / 255., 10. / 255., 18. / 255., 0.55),
+            default_focus_app_id: None,
+            close_on_backdrop_click: true,
+        }
+    }
+}
+
+#[derive(knuffel::Decode, Debug, Clone, PartialEq)]
+pub struct OverlayPart {
+    #[knuffel(child)]
+    pub backdrop_color: Option<Color>,
+    #[knuffel(child, unwrap(argument))]
+    pub default_focus_app_id: Option<String>,
+    #[knuffel(child, unwrap(argument))]
+    pub close_on_backdrop_click: Option<bool>,
+}
+
+impl MergeWith<OverlayPart> for Overlay {
+    fn merge_with(&mut self, part: &OverlayPart) {
+        merge_clone!((self, part), backdrop_color, close_on_backdrop_click);
+        merge_clone_opt!((self, part), default_focus_app_id);
+    }
+}
+
 impl MergeWith<OverviewPart> for Overview {
     fn merge_with(&mut self, part: &OverviewPart) {
         merge!((self, part), zoom, workspace_shadow);

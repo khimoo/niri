@@ -83,6 +83,7 @@ pub struct Config {
     pub blur: Blur,
     pub gestures: Gestures,
     pub overview: Overview,
+    pub overlay: Overlay,
     pub environment: Environment,
     pub xwayland_satellite: XwaylandSatellite,
     pub window_rules: Vec<WindowRule>,
@@ -204,6 +205,7 @@ where
                 "blur" => m_merge!(blur),
                 "gestures" => m_merge!(gestures),
                 "overview" => m_merge!(overview),
+                "overlay" => m_merge!(overlay),
                 "xwayland-satellite" => m_merge!(xwayland_satellite),
                 "switch-events" => m_merge!(switch_events),
                 "debug" => m_merge!(debug),
@@ -633,6 +635,35 @@ mod tests {
     use smithay::input::keyboard::Keysym;
 
     use super::*;
+
+    #[test]
+    fn parse_overlay_and_window_placement() {
+        let config = do_parse(
+            r##"
+            overlay {
+                backdrop-color "#11223380"
+                default-focus-app-id "org.quickshell"
+                close-on-backdrop-click false
+            }
+            window-rule {
+                open-in-overlay true
+            }
+            window-rule {
+                open-in-overlay false
+            }
+            "##,
+        );
+        assert_eq!(
+            config.overlay,
+            Overlay {
+                backdrop_color: Color::from_rgba8_unpremul(17, 34, 51, 128),
+                default_focus_app_id: Some("org.quickshell".into()),
+                close_on_backdrop_click: false,
+            }
+        );
+        assert_eq!(config.window_rules[0].open_in_overlay, Some(true));
+        assert_eq!(config.window_rules[1].open_in_overlay, Some(false));
+    }
 
     #[test]
     fn can_create_default_config() {
@@ -2217,6 +2248,16 @@ mod tests {
                     },
                 },
             },
+            overlay: Overlay {
+                backdrop_color: Color {
+                    r: 0.039215688,
+                    g: 0.039215688,
+                    b: 0.07058824,
+                    a: 0.55,
+                },
+                default_focus_app_id: None,
+                close_on_backdrop_click: true,
+            },
             environment: Environment(
                 [
                     EnvironmentVariable {
@@ -2317,6 +2358,7 @@ mod tests {
                     open_focused: Some(
                         true,
                     ),
+                    open_in_overlay: None,
                     on_xdg_activate: Some(
                         Ignore,
                     ),

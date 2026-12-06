@@ -196,6 +196,41 @@ cursor {
 }
 ```
 
+### `overlay`
+
+Each monitor has an overlay workspace for utility windows. The overlay uses the scrolling layout and supports floating windows. The [overlay actions](./Configuration:-Key-Bindings.md#overlay-actions) show or hide it on all monitors together.
+
+This example puts the Quickshell Hub in the overlay and focuses it when you open the overlay.
+Use `block-out-from "screencast"` to keep overlay windows out of screencasts.
+Replace the existing `Mod+D` binding if you have one.
+
+```kdl
+overlay {
+    default-focus-app-id "org.quickshell";
+}
+
+window-rule {
+    match app-id="^org[.]quickshell$"
+    open-in-overlay true
+    block-out-from "screencast"
+}
+
+binds {
+    Mod+D { toggle-overlay; }
+}
+```
+
+- `backdrop-color` sets the full-output backdrop. It defaults to RGB `10, 10, 18` at 55% opacity.
+- `default-focus-app-id` selects the overlay window to focus when you open the overlay. By default, opening the overlay focuses the active overlay window on the active monitor.
+- `close-on-backdrop-click` closes the overlay when you left-click the backdrop. This setting defaults to `true`.
+
+Automatic window placement uses the [`open-in-overlay` rule](./Configuration:-Window-Rules.md#open-in-overlay).
+
+Clients can close the overlay with `niri msg action close-overlay` and query its visibility with `niri msg --json overlay-state`.
+Use `niri msg --json event-stream` to subscribe to `OverlayOpenedOrClosed` events.
+
+Interactive move is disabled for overlay windows, including Mod+drag and client title-bar drags.
+
 ### `overview`
 
 <sup>Since: 25.05</sup>

@@ -1,0 +1,488 @@
+use std::collections::HashSet;
+
+use niri_config::recent_windows::{MruDirection, MruScope};
+use niri_config::{Action, Config};
+use niri_ipc::state::{EventStreamState, EventStreamStatePart as _};
+use niri_ipc::Event;
+use smithay::backend::input::InputTime;
+use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_toplevel;
+use smithay::utils::{Logical, Point};
+use wayland_client::protocol::{wl_pointer, wl_surface};
+
+use super::client::ClientId;
+use super::Fixture;
+use crate::niri::KeyboardFocus;
+use crate::utils::with_toplevel_role;
+use crate::window::mapped::MappedId;
+
+const CONFIG: &str = r#"
+    animations { off; }
+    overlay {
+        default-focus-app-id "overlay-hub"
+    }
+    window-rule {
+        on-xdg-activate "focus"
+    }
+    window-rule {
+        match app-id="^overlay-"
+        open-in-overlay true
+    }
+    window-rule {
+        match app-id="^overlay-hub$"
+        open-on-output "headless-2"
+    }
+"#;
+
+fn setup() -> (Fixture, ClientId) {
+    let mut fixture = Fixture::with_config(Config::parse_mem(CONFIG).unwrap());
+    fixture.add_output(1, (800, 600));
+    fixture.add_output(2, (800, 600));
+    let client = fixture.add_client();
+    (fixture, client)
+}
+
+fn act(fixture: &mut Fixture, action: Action) {
+    let state = fixture.niri_state();
+    state.do_action(action, false, InputTime::now());
+    state.refresh_and_flush_clients();
+    fixture.niri_complete_animations();
+}
+
+fn map(fixture: &mut Fixture, client: ClientId, app_id: &str) -> wl_surface::WlSurface {
+    let window = fixture.client(client).create_window();
+    let surface = window.surface.clone();
+    window.xdg_toplevel.set_app_id(app_id.to_owned());
+    window.commit();
+    fixture.double_roundtrip(client);
+    let window = fixture.client(client).window(&surface);
+    window.attach_new_buffer();
+    window.set_size(280, 400);
+    window.ack_last_and_commit();
+    fixture.double_roundtrip(client);
+    fixture.niri_complete_animations();
+    surface
+}
+
+fn focused_app(fixture: &mut Fixture) -> Option<String> {
+    let niri = fixture.niri();
+    let mapped = niri.layout.focus()?;
+    assert!(matches!(&niri.keyboard_focus,
+        KeyboardFocus::Layout { surface: Some(surface) }
+        if surface == mapped.toplevel().wl_surface()
+    ));
+    with_toplevel_role(mapped.toplevel(), |role| role.app_id.clone())
+}
+
+fn window_id(fixture: &mut Fixture, app_id: &str) -> MappedId {
+    fixture
+        .niri()
+        .layout
+        .windows()
+        .find_map(|(_, mapped)| {
+            with_toplevel_role(mapped.toplevel(), |role| {
+                (role.app_id.as_deref() == Some(app_id)).then(|| mapped.id())
+            })
+        })
+        .unwrap()
+}
+
+fn assert_overlay_window(fixture: &mut Fixture, app_id: &str, in_overlay: bool) {
+    let id = window_id(fixture, app_id);
+    let niri = fixture.niri();
+    let window = niri.find_window_by_id(id).unwrap();
+    assert_eq!(niri.layout.is_overlay_window(&window), in_overlay);
+    niri.layout.with_windows(|mapped, _, ws_id, _| {
+        if mapped.id() == id {
+            assert_eq!(ws_id.is_none(), in_overlay);
+        }
+    });
+}
+
+#[test]
+fn overlay_mapping_while_closed_preserves_focus() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "normal");
+    let output = fixture.niri().layout.active_output().unwrap().clone();
+
+    map(&mut fixture, client, "overlay-hub");
+    assert!(!fixture.niri().layout.is_overlay_open());
+    assert_eq!(fixture.niri().layout.active_output(), Some(&output));
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal"));
+    assert_overlay_window(&mut fixture, "overlay-hub", true);
+}
+
+#[test]
+fn actions_toggle_every_monitor_and_restore_normal_focus() {
+    let (mut fixture, client) = setup();
+    fixture.niri_focus_output(2);
+    map(&mut fixture, client, "normal-secondary");
+    fixture.niri_focus_output(1);
+    map(&mut fixture, client, "normal-primary");
+    map(&mut fixture, client, "overlay-local");
+    map(&mut fixture, client, "overlay-hub");
+    let outputs = [fixture.niri_output(1), fixture.niri_output(2)];
+
+    for action in [Action::ToggleOverlay, Action::OpenOverlay] {
+        act(&mut fixture, action);
+        assert_eq!(fixture.niri().layout.active_output(), Some(&outputs[1]));
+        assert_eq!(focused_app(&mut fixture).as_deref(), Some("overlay-hub"));
+
+        for output in &outputs {
+            let origin = fixture
+                .niri()
+                .global_space
+                .output_geometry(output)
+                .unwrap()
+                .loc
+                .to_f64();
+            assert!(
+                fixture
+                    .niri()
+                    .contents_under(origin + Point::from((799., 599.)))
+                    .overlay_backdrop
+            );
+        }
+
+        act(&mut fixture, Action::CloseOverlay);
+        assert_eq!(
+            focused_app(&mut fixture).as_deref(),
+            Some("normal-secondary")
+        );
+        for output in &outputs {
+            let origin = fixture
+                .niri()
+                .global_space
+                .output_geometry(output)
+                .unwrap()
+                .loc
+                .to_f64();
+            assert!(
+                !fixture
+                    .niri()
+                    .contents_under(origin + Point::from((799., 599.)))
+                    .overlay_backdrop
+            );
+        }
+    }
+}
+
+#[test]
+fn default_focus_overlay_window_is_activated_on_each_open() {
+    let (mut fixture, client) = setup();
+    let hub = map(&mut fixture, client, "overlay-hub");
+    let _ = fixture.client(client).window(&hub).recent_configures();
+
+    for (action, activated) in [
+        (Action::OpenOverlay, true),
+        (Action::CloseOverlay, false),
+        (Action::OpenOverlay, true),
+    ] {
+        act(&mut fixture, action);
+        fixture.double_roundtrip(client);
+        let configure = fixture
+            .client(client)
+            .window(&hub)
+            .recent_configures()
+            .last()
+            .expect("overlay visibility change should send a configure");
+        assert_eq!(
+            configure.states.contains(&xdg_toplevel::State::Activated),
+            activated
+        );
+    }
+}
+
+#[test]
+fn ipc_window_overlay_membership_tracks_toggles() {
+    let (mut fixture, client) = setup();
+    let (_, events) = fixture
+        .niri()
+        .ipc_server
+        .as_ref()
+        .unwrap()
+        .subscribe_for_test();
+    let expect_window = |app_id: &str, is_in_overlay| {
+        let window = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                Event::WindowOpenedOrChanged { window }
+                    if window.app_id.as_deref() == Some(app_id) =>
+                {
+                    Some(window)
+                }
+                _ => None,
+            })
+            .expect("IPC should send a window change");
+        assert_eq!(window.is_in_overlay, is_in_overlay);
+        window.id
+    };
+
+    map(&mut fixture, client, "overlay-local");
+    expect_window("overlay-local", true);
+    map(&mut fixture, client, "normal");
+    let id = expect_window("normal", false);
+
+    act(&mut fixture, Action::ToggleWindowOverlay);
+    assert_eq!(expect_window("normal", true), id);
+
+    act(&mut fixture, Action::OpenOverlay);
+    act(&mut fixture, Action::ToggleWindowOverlay);
+    assert_eq!(expect_window("normal", false), id);
+}
+
+#[test]
+fn ipc_overlay_events_track_implicit_close_and_initial_state() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "overlay-hub");
+    act(&mut fixture, Action::OpenOverlay);
+
+    let (initial, events) = fixture
+        .niri()
+        .ipc_server
+        .as_ref()
+        .unwrap()
+        .subscribe_for_test();
+    let mut replica = EventStreamState::default();
+    for event in initial {
+        assert!(replica.apply(event).is_none());
+    }
+    assert!(replica.overlay.is_open);
+
+    map(&mut fixture, client, "normal");
+    let closed = std::iter::from_fn(|| events.try_recv().ok())
+        .find(|event| matches!(event, Event::OverlayOpenedOrClosed { is_open: false }))
+        .expect("mapping a normal window should send an overlay close event");
+    assert!(replica.apply(closed).is_none());
+    assert!(!replica.overlay.is_open);
+}
+
+#[test]
+fn recent_windows_cycles_only_normal_windows() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "normal-one");
+    map(&mut fixture, client, "normal-two");
+    map(&mut fixture, client, "overlay-local");
+    act(&mut fixture, Action::OpenOverlay);
+
+    let expected = HashSet::from([
+        window_id(&mut fixture, "normal-one"),
+        window_id(&mut fixture, "normal-two"),
+    ]);
+    let mut seen = HashSet::new();
+    for _ in 0..3 {
+        act(
+            &mut fixture,
+            Action::MruAdvance {
+                direction: MruDirection::Forward,
+                scope: Some(MruScope::All),
+                filter: None,
+            },
+        );
+        seen.insert(fixture.niri().window_mru_ui.current_window_id().unwrap());
+    }
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn column_and_close_actions_follow_visible_workspace() {
+    let (mut fixture, client) = setup();
+    for layer in ["normal", "overlay"] {
+        map(&mut fixture, client, &format!("{layer}-one"));
+        let second = map(&mut fixture, client, &format!("{layer}-two"));
+        if layer == "overlay" {
+            act(&mut fixture, Action::OpenOverlay);
+        }
+
+        act(&mut fixture, Action::FocusColumnLeft);
+        assert_eq!(focused_app(&mut fixture), Some(format!("{layer}-one")));
+        act(&mut fixture, Action::FocusColumnRight);
+        assert_eq!(focused_app(&mut fixture), Some(format!("{layer}-two")));
+
+        act(&mut fixture, Action::MoveColumnToFirst(true));
+        act(&mut fixture, Action::FocusColumnLast);
+        assert_eq!(focused_app(&mut fixture), Some(format!("{layer}-one")));
+        act(&mut fixture, Action::FocusColumnFirst);
+        assert_eq!(focused_app(&mut fixture), Some(format!("{layer}-two")));
+
+        act(&mut fixture, Action::CloseWindow);
+        fixture.double_roundtrip(client);
+        assert!(fixture.client(client).window(&second).close_requested);
+    }
+}
+
+#[test]
+fn normal_mapping_closes_overlay_and_toggle_window_changes_placement() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "normal-one");
+    map(&mut fixture, client, "overlay-local");
+    act(&mut fixture, Action::OpenOverlay);
+
+    map(&mut fixture, client, "normal-two");
+    assert!(!fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal-two"));
+    assert_overlay_window(&mut fixture, "normal-two", false);
+
+    act(&mut fixture, Action::ToggleWindowOverlay);
+    assert!(!fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal-one"));
+    assert_overlay_window(&mut fixture, "normal-two", true);
+    act(&mut fixture, Action::OpenOverlay);
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal-two"));
+    act(&mut fixture, Action::ToggleWindowOverlay);
+    assert!(!fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal-two"));
+    assert_overlay_window(&mut fixture, "normal-two", false);
+}
+
+fn request_activation(fixture: &mut Fixture, id: ClientId, surface: &wl_surface::WlSurface) {
+    let client = fixture.client(id);
+    let activation = client.state.xdg_activation.clone().unwrap();
+    activation.get_activation_token(&client.qh, ()).commit();
+    fixture.double_roundtrip(id);
+    let token = fixture.client(id).state.activation_token.take().unwrap();
+    activation.activate(token, surface);
+    fixture.double_roundtrip(id);
+}
+
+#[test]
+fn xdg_activation_and_focus_window_switch_layers() {
+    let (mut fixture, client) = setup();
+    let normal = map(&mut fixture, client, "normal");
+    let overlay = map(&mut fixture, client, "overlay-local");
+    let normal_id = window_id(&mut fixture, "normal");
+    let overlay_id = window_id(&mut fixture, "overlay-local");
+
+    request_activation(&mut fixture, client, &overlay);
+    assert!(fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("overlay-local"));
+    request_activation(&mut fixture, client, &normal);
+    assert!(!fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal"));
+
+    act(&mut fixture, Action::FocusWindow(overlay_id.get()));
+    assert!(fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("overlay-local"));
+    act(&mut fixture, Action::FocusWindow(normal_id.get()));
+    assert!(!fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal"));
+}
+
+fn pointer_location(fixture: &mut Fixture) -> Point<f64, Logical> {
+    fixture
+        .niri()
+        .seat
+        .get_pointer()
+        .unwrap()
+        .current_location()
+}
+
+fn pointer_move(fixture: &mut Fixture, client: ClientId, point: Point<f64, Logical>) {
+    let delta = point - pointer_location(fixture);
+    let pointer = fixture.client(client).state.virtual_pointer();
+    pointer.motion(0, delta.x, delta.y);
+    pointer.frame();
+    fixture.double_roundtrip(client);
+    assert_eq!(pointer_location(fixture), point);
+}
+
+fn pointer_button(fixture: &mut Fixture, client: ClientId, state: wl_pointer::ButtonState) {
+    let pointer = fixture.client(client).state.virtual_pointer();
+    pointer.button(0, 0x110, state);
+    pointer.frame();
+    fixture.double_roundtrip(client);
+}
+
+fn hit_point(fixture: &mut Fixture, output_idx: u8, app_id: &str) -> Point<f64, Logical> {
+    let id = window_id(fixture, app_id);
+    let output = fixture.niri_output(output_idx);
+    let niri = fixture.niri();
+    let window = niri.find_window_by_id(id).unwrap();
+    let geometry = niri.global_space.output_geometry(&output).unwrap();
+    for y in (0..geometry.size.h).step_by(20) {
+        for x in (0..geometry.size.w).step_by(20) {
+            let point = (geometry.loc + Point::from((x, y))).to_f64();
+            if niri
+                .contents_under(point)
+                .window
+                .is_some_and(|(candidate, _)| candidate == window)
+            {
+                return point;
+            }
+        }
+    }
+    panic!("could not hit {app_id} on {output_idx}");
+}
+
+#[test]
+fn backdrop_click_drag_and_cross_output_click() {
+    use wl_pointer::ButtonState::{Pressed, Released};
+
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "overlay-hub");
+    map(&mut fixture, client, "overlay-local-one");
+    map(&mut fixture, client, "overlay-local-two");
+    act(&mut fixture, Action::OpenOverlay);
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("overlay-hub"));
+
+    let window = hit_point(&mut fixture, 1, "overlay-local-one");
+    pointer_move(&mut fixture, client, window);
+    pointer_button(&mut fixture, client, Pressed);
+    pointer_button(&mut fixture, client, Released);
+    let primary = fixture.niri_output(1);
+    assert_eq!(fixture.niri().layout.active_output(), Some(&primary));
+    assert_eq!(
+        focused_app(&mut fixture).as_deref(),
+        Some("overlay-local-one")
+    );
+    assert_eq!(pointer_location(&mut fixture), window);
+
+    let backdrop = Point::from((790., 590.));
+    assert!(fixture.niri().contents_under(backdrop).overlay_backdrop);
+    pointer_move(&mut fixture, client, backdrop);
+    pointer_button(&mut fixture, client, Pressed);
+    pointer_move(&mut fixture, client, backdrop - Point::from((60., 0.)));
+    pointer_move(&mut fixture, client, backdrop);
+    pointer_button(&mut fixture, client, Released);
+    assert!(fixture.niri().layout.is_overlay_open());
+
+    pointer_button(&mut fixture, client, Pressed);
+    pointer_button(&mut fixture, client, Released);
+    assert!(!fixture.niri().layout.is_overlay_open());
+}
+
+#[test]
+fn overlay_windows_survive_output_removal_and_reconnection() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "overlay-hub");
+    map(&mut fixture, client, "overlay-local");
+    let fullscreen = window_id(&mut fixture, "overlay-hub").get();
+    let floating = window_id(&mut fixture, "overlay-local").get();
+    act(&mut fixture, Action::FullscreenWindowById(fullscreen));
+    act(&mut fixture, Action::ToggleWindowFloatingById(floating));
+
+    let removed = fixture.niri_output(2);
+    let primary = fixture.niri_output(1);
+    fixture.niri().remove_output(&removed);
+
+    let ids = [
+        window_id(&mut fixture, "overlay-hub"),
+        window_id(&mut fixture, "overlay-local"),
+    ];
+    for (monitor, mapped) in fixture.niri().layout.windows() {
+        assert!(ids.contains(&mapped.id()));
+        assert_eq!(monitor.unwrap().output(), &primary);
+    }
+
+    fixture.niri().remove_output(&primary);
+    for name in ["overlay-hub", "overlay-local"] {
+        assert_overlay_window(&mut fixture, name, true);
+    }
+
+    fixture.add_output(3, (800, 600));
+    let restored = fixture.niri_output(1);
+    assert_eq!(
+        fixture.niri().layout.windows_for_output(&restored).count(),
+        ids.len()
+    );
+    act(&mut fixture, Action::OpenOverlay);
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("overlay-hub"));
+}

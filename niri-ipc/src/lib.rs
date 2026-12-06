@@ -117,6 +117,8 @@ pub enum Request {
     ReturnError,
     /// Request information about the overview.
     OverviewState,
+    /// Query visibility of the per-monitor overlays.
+    OverlayState,
     /// Request information about screencasts.
     Casts,
 }
@@ -163,6 +165,8 @@ pub enum Response {
     OutputConfigChanged(OutputConfigChanged),
     /// Information about the overview.
     OverviewState(Overview),
+    /// Visibility of the per-monitor overlays.
+    OverlayState(Overlay),
     /// Information about screencasts.
     Casts(Vec<Cast>),
 }
@@ -173,6 +177,14 @@ pub enum Response {
 pub struct Overview {
     /// Whether the overview is currently open.
     pub is_open: bool,
+}
+
+/// Visibility shared by all monitor overlays.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct Overlay {
+    /// Whether the overlay is visible.
+    pub open: bool,
 }
 
 /// Color picked from the screen.
@@ -1166,6 +1178,14 @@ pub enum Action {
     OpenOverview {},
     /// Close the Overview.
     CloseOverview {},
+    /// Toggle the overlay.
+    ToggleOverlay {},
+    /// Show the overlay on every monitor.
+    OpenOverlay {},
+    /// Hide the overlay on every monitor.
+    CloseOverlay {},
+    /// Move the focused window between the overlay and the active normal workspace.
+    ToggleWindowOverlay {},
     /// Toggle urgent status of a window.
     ToggleWindowUrgent {
         /// Id of the window to toggle urgent.
@@ -1638,6 +1658,9 @@ pub struct Window {
     ///
     /// If the window isn't floating then it is in the tiling layout.
     pub is_floating: bool,
+    /// Whether this window belongs to an overlay workspace, even when the overlay is closed.
+    #[serde(default)]
+    pub is_in_overlay: bool,
     /// Whether this window requests your attention.
     pub is_urgent: bool,
     /// Position- and size-related properties of the window.
@@ -2001,6 +2024,13 @@ pub enum Event {
     /// The overview was opened or closed.
     OverviewOpenedOrClosed {
         /// The new state of the overview.
+        is_open: bool,
+    },
+    /// Visibility of the per-monitor overlays changed.
+    ///
+    /// The event stream also sends this event on connect with the current visibility.
+    OverlayOpenedOrClosed {
+        /// Whether all monitor overlays are now visible.
         is_open: bool,
     },
     /// The configuration was reloaded.

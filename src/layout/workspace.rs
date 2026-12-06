@@ -565,6 +565,17 @@ impl<W: LayoutElement> Workspace<W> {
         self.set_view_size(scale, transform, view_size, working_area);
     }
 
+    pub(super) fn update_overlay_output_size(&mut self) {
+        let output = self.output.as_ref().unwrap();
+        let size = output_size(output);
+        self.set_view_size(
+            output.current_scale(),
+            output.current_transform(),
+            size,
+            Rectangle::from_size(size),
+        );
+    }
+
     fn set_view_size(
         &mut self,
         scale: smithay::output::Scale,

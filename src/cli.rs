@@ -109,6 +109,8 @@ pub enum Msg {
     RequestError,
     /// Print the overview state.
     OverviewState,
+    /// Print the overlay state.
+    OverlayState,
     /// List screencasts.
     Casts,
     /// Send a raw JSON request to the compositor, reading from stdin.

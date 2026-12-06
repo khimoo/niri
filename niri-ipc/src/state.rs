@@ -44,6 +44,9 @@ pub struct EventStreamState {
     /// State of the overview.
     pub overview: OverviewState,
 
+    /// Visibility shared by all monitor overlays.
+    pub overlay: OverlayState,
+
     /// State of the config.
     pub config: ConfigState,
 
@@ -82,6 +85,13 @@ pub struct OverviewState {
     pub is_open: bool,
 }
 
+/// Latest overlay visibility reported by the event stream.
+#[derive(Debug, Default)]
+pub struct OverlayState {
+    /// Whether the overlay is visible.
+    pub is_open: bool,
+}
+
 /// The config state communicated over the event stream.
 #[derive(Debug, Default)]
 pub struct ConfigState {
@@ -115,6 +125,7 @@ impl EventStreamStatePart for EventStreamState {
         events.extend(self.windows.replicate());
         events.extend(self.keyboard_layouts.replicate());
         events.extend(self.overview.replicate());
+        events.extend(self.overlay.replicate());
         events.extend(self.config.replicate());
         events.extend(self.casts.replicate());
         events.extend(self.touchpad.replicate());
@@ -126,6 +137,7 @@ impl EventStreamStatePart for EventStreamState {
         let event = self.windows.apply(event)?;
         let event = self.keyboard_layouts.apply(event)?;
         let event = self.overview.apply(event)?;
+        let event = self.overlay.apply(event)?;
         let event = self.config.apply(event)?;
         let event = self.casts.apply(event)?;
         let event = self.touchpad.apply(event)?;
@@ -297,6 +309,24 @@ impl EventStreamStatePart for OverviewState {
     }
 }
 
+impl EventStreamStatePart for OverlayState {
+    fn replicate(&self) -> Vec<Event> {
+        vec![Event::OverlayOpenedOrClosed {
+            is_open: self.is_open,
+        }]
+    }
+
+    fn apply(&mut self, event: Event) -> Option<Event> {
+        match event {
+            Event::OverlayOpenedOrClosed { is_open } => {
+                self.is_open = is_open;
+            }
+            event => return Some(event),
+        }
+        None
+    }
+}
+
 impl EventStreamStatePart for ConfigState {
     fn replicate(&self) -> Vec<Event> {
         vec![Event::ConfigLoaded {
@@ -352,5 +382,37 @@ impl EventStreamStatePart for TouchpadState {
             event => return Some(event),
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Overlay, Request, Response};
+
+    #[test]
+    fn overlay_state_round_trips_between_clients() {
+        assert!(matches!(
+            serde_json::from_str("\"OverlayState\"").unwrap(),
+            Request::OverlayState
+        ));
+
+        let mut state = EventStreamState::default();
+        let mut replica = EventStreamState::default();
+        for is_open in [true, false] {
+            assert!(state
+                .apply(Event::OverlayOpenedOrClosed { is_open })
+                .is_none());
+            for event in state.replicate() {
+                replica.apply(event);
+            }
+            assert_eq!(replica.overlay.is_open, is_open);
+        }
+
+        let response = Response::OverlayState(Overlay { open: true });
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({ "OverlayState": { "open": true } })
+        );
     }
 }

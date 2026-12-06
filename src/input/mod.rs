@@ -78,6 +78,7 @@ pub mod touch_overview_grab;
 
 use backend_ext::{NiriInputBackend as InputBackend, NiriInputDevice as _};
 
+pub(crate) const POINTER_DRAG_THRESHOLD_SQUARED: f64 = 8. * 8.;
 pub const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1449,7 +1450,7 @@ impl State {
                 if let Some((output, ws)) = self.niri.workspace_under_cursor(true) {
                     let ws_id = ws.id();
                     let ws = {
-                        let mut workspaces = self.niri.layout.workspaces_mut();
+                        let mut workspaces = self.niri.layout.all_workspaces_mut();
                         workspaces.find(|ws| ws.id() == ws_id).unwrap()
                     };
                     ws.focus_left();
@@ -1469,7 +1470,7 @@ impl State {
                 if let Some((output, ws)) = self.niri.workspace_under_cursor(true) {
                     let ws_id = ws.id();
                     let ws = {
-                        let mut workspaces = self.niri.layout.workspaces_mut();
+                        let mut workspaces = self.niri.layout.all_workspaces_mut();
                         workspaces.find(|ws| ws.id() == ws_id).unwrap()
                     };
                     ws.focus_right();
@@ -1670,18 +1671,27 @@ impl State {
                 self.niri.queue_redraw_all();
             }
             Action::MoveWindowToWorkspaceDown(focus) => {
+                if self.niri.layout.is_overlay_open() {
+                    return;
+                }
                 self.niri.layout.move_to_workspace_down(focus);
                 self.maybe_warp_cursor_to_focus();
                 // FIXME: granular
                 self.niri.queue_redraw_all();
             }
             Action::MoveWindowToWorkspaceUp(focus) => {
+                if self.niri.layout.is_overlay_open() {
+                    return;
+                }
                 self.niri.layout.move_to_workspace_up(focus);
                 self.maybe_warp_cursor_to_focus();
                 // FIXME: granular
                 self.niri.queue_redraw_all();
             }
             Action::MoveWindowToWorkspace(reference, focus) => {
+                if self.niri.layout.is_overlay_open() {
+                    return;
+                }
                 let Some((output, index)) = self.niri.resolve_workspace_reference(reference) else {
                     return;
                 };
@@ -1717,8 +1727,14 @@ impl State {
                 reference,
                 focus,
             } => {
+                if self.niri.layout.is_overlay_open() {
+                    return;
+                }
                 let id = MappedId::specific(id);
                 if let Some(window) = self.niri.find_window_by_id(id) {
+                    if self.niri.layout.is_overlay_window(&window) {
+                        return;
+                    }
                     if let Some((output, index)) =
                         self.niri.find_output_and_workspace_index(reference)
                     {
@@ -1781,18 +1797,27 @@ impl State {
                 self.move_column_to_new_workspace(reference, false, focus);
             }
             Action::MoveColumnToWorkspaceDown(focus) => {
+                if self.niri.layout.is_overlay_open() {
+                    return;
+                }
                 self.niri.layout.move_column_to_workspace_down(focus);
                 self.maybe_warp_cursor_to_focus();
                 // FIXME: granular
                 self.niri.queue_redraw_all();
             }
             Action::MoveColumnToWorkspaceUp(focus) => {
+                if self.niri.layout.is_overlay_open() {
+                    return;
+                }
                 self.niri.layout.move_column_to_workspace_up(focus);
                 self.maybe_warp_cursor_to_focus();
                 // FIXME: granular
                 self.niri.queue_redraw_all();
             }
             Action::MoveColumnToWorkspace(reference, focus) => {
+                if self.niri.layout.is_overlay_open() {
+                    return;
+                }
                 let Some((output, index)) = self.niri.resolve_workspace_reference(reference) else {
                     return;
                 };
@@ -1829,6 +1854,7 @@ impl State {
             }
             Action::FocusWorkspaceDownUnderMouse => {
                 if let Some(output) = self.niri.output_under_cursor() {
+                    self.set_overlay_visible(false);
                     if let Some(mon) = self.niri.layout.monitor_for_output_mut(&output) {
                         mon.switch_workspace_down();
                         self.maybe_warp_cursor_to_focus();
@@ -1846,6 +1872,7 @@ impl State {
             }
             Action::FocusWorkspaceUpUnderMouse => {
                 if let Some(output) = self.niri.output_under_cursor() {
+                    self.set_overlay_visible(false);
                     if let Some(mon) = self.niri.layout.monitor_for_output_mut(&output) {
                         mon.switch_workspace_up();
                         self.maybe_warp_cursor_to_focus();
@@ -2581,7 +2608,7 @@ impl State {
                 let window = self
                     .niri
                     .layout
-                    .workspaces_mut()
+                    .all_workspaces_mut()
                     .find_map(|ws| ws.windows_mut().find(|w| w.id().get() == id));
                 if let Some(window) = window {
                     if window.rules().opacity.is_some_and(|o| o != 1.) {
@@ -2623,6 +2650,10 @@ impl State {
             Action::StopCast(session_id) => {
                 self.niri.stop_cast(CastSessionId::from(session_id));
             }
+            Action::ToggleOverlay => self.set_overlay_visible(!self.niri.layout.is_overlay_open()),
+            Action::OpenOverlay => self.set_overlay_visible(true),
+            Action::CloseOverlay => self.set_overlay_visible(false),
+            Action::ToggleWindowOverlay => self.toggle_focused_window_overlay(),
             Action::ToggleOverview => {
                 self.niri.layout.toggle_overview();
                 self.niri.queue_redraw_all();
@@ -2641,7 +2672,7 @@ impl State {
                 let window = self
                     .niri
                     .layout
-                    .workspaces_mut()
+                    .all_workspaces_mut()
                     .find_map(|ws| ws.windows_mut().find(|w| w.id().get() == id));
                 if let Some(window) = window {
                     let urgent = window.is_urgent();
@@ -2653,7 +2684,7 @@ impl State {
                 let window = self
                     .niri
                     .layout
-                    .workspaces_mut()
+                    .all_workspaces_mut()
                     .find_map(|ws| ws.windows_mut().find(|w| w.id().get() == id));
                 if let Some(window) = window {
                     window.set_urgent(true);
@@ -2664,7 +2695,7 @@ impl State {
                 let window = self
                     .niri
                     .layout
-                    .workspaces_mut()
+                    .all_workspaces_mut()
                     .find_map(|ws| ws.windows_mut().find(|w| w.id().get() == id));
                 if let Some(window) = window {
                     window.set_urgent(false);
@@ -3113,6 +3144,7 @@ impl State {
         }
 
         self.niri.pointer_contents.clone_from(&under);
+        self.niri.update_backdrop_press(new_pos);
 
         pointer.motion(
             self,
@@ -3217,6 +3249,7 @@ impl State {
         }
 
         self.niri.pointer_contents.clone_from(&under);
+        self.niri.update_backdrop_press(pos);
 
         pointer.motion(
             self,
@@ -3322,6 +3355,13 @@ impl State {
             return;
         }
 
+        if button == Some(MouseButton::Left)
+            && button_state == ButtonState::Released
+            && self.overlay_backdrop_button(button_state)
+        {
+            return;
+        }
+
         if ButtonState::Pressed == button_state {
             self.niri.cancel_interrupted_release_binds();
 
@@ -3381,6 +3421,10 @@ impl State {
             // We received an event for the regular pointer, so show it now.
             self.niri.pointer_visibility = PointerVisibility::Visible;
             self.niri.tablet_cursor_location = None;
+            if button == Some(MouseButton::Left) && self.overlay_backdrop_button(button_state) {
+                self.update_pointer_contents();
+                return;
+            }
 
             let is_overview_open = self.niri.layout.is_overview_open();
 

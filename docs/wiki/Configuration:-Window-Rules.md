@@ -518,6 +518,17 @@ window-rule {
 }
 ```
 
+#### `open-in-overlay`
+
+Set `open-in-overlay true` to place a new window in the monitor's [overlay](./Configuration:-Miscellaneous.md#overlay). The window stays hidden until you open the overlay. A dialog placed next to an overlay window opens in the same overlay.
+
+```kdl
+window-rule {
+    match app-id="^org[.]quickshell$"
+    open-in-overlay true
+}
+```
+
 #### `open-focused`
 
 <sup>Since: 25.01</sup>

@@ -36,6 +36,8 @@ pub struct WindowRule {
     #[knuffel(child, unwrap(argument))]
     pub open_focused: Option<bool>,
     #[knuffel(child, unwrap(argument))]
+    pub open_in_overlay: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
     pub on_xdg_activate: Option<OnXdgActivate>,
     #[knuffel(child, unwrap(argument))]
     pub grab_mouse_when_focused: Option<bool>,

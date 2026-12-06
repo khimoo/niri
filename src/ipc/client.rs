@@ -48,6 +48,7 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
         Msg::EventStream => Request::EventStream,
         Msg::RequestError => Request::ReturnError,
         Msg::OverviewState => Request::OverviewState,
+        Msg::OverlayState => Request::OverlayState,
         Msg::Casts => Request::Casts,
         Msg::RawRequest => {
             let mut buf = Vec::new();
@@ -493,6 +494,9 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                     Event::KeyboardLayoutSwitched { idx } => {
                         println!("Keyboard layout switched: {idx}");
                     }
+                    Event::OverlayOpenedOrClosed { is_open } => {
+                        println!("Overlay toggled: {is_open}");
+                    }
                     Event::OverviewOpenedOrClosed { is_open: opened } => {
                         println!("Overview toggled: {opened}");
                     }
@@ -526,6 +530,21 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                         println!("Touchpad enabled: {on}");
                     }
                 }
+            }
+        }
+        Msg::OverlayState => {
+            let Response::OverlayState(overlay) = response else {
+                bail!("unexpected response: expected Overlay, got {response:?}");
+            };
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&overlay).context("error formatting response")?
+                );
+            } else {
+                let status = if overlay.open { "open" } else { "closed" };
+                println!("Overlay is {status}.");
             }
         }
         Msg::OverviewState => {
@@ -726,6 +745,10 @@ fn print_window(window: &Window) {
     println!(
         "  Is floating: {}",
         if window.is_floating { "yes" } else { "no" }
+    );
+    println!(
+        "  Is in overlay: {}",
+        if window.is_in_overlay { "yes" } else { "no" }
     );
 
     if let Some(pid) = window.pid {

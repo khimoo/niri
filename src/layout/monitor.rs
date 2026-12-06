@@ -24,7 +24,7 @@ use crate::layout::RenderLayer;
 use crate::niri_render_elements;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::shadow::ShadowRenderElement;
-use crate::render_helpers::solid_color::SolidColorRenderElement;
+use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::xray::XrayPos;
 use crate::render_helpers::RenderCtx;
 use crate::rubber_band::RubberBand;
@@ -65,6 +65,9 @@ pub struct Monitor<W: LayoutElement> {
     working_area: Rectangle<f64, Logical>,
     // Must always contain at least one.
     pub(super) workspaces: Vec<Workspace<W>>,
+    pub(super) overlay: Workspace<W>,
+    pub(super) overlay_open: bool,
+    pub(super) overlay_backdrop: SolidColorBuffer,
     /// Index of the currently active workspace.
     pub(super) active_workspace_idx: usize,
     /// ID of the previously active workspace.
@@ -328,6 +331,8 @@ impl<W: LayoutElement> Monitor<W> {
         let ws = Workspace::new(output.clone(), clock.clone(), options.clone());
         workspaces.push(ws);
 
+        let mut overlay = Workspace::new(output.clone(), clock.clone(), options.clone());
+        overlay.update_overlay_output_size();
         Self {
             output_name: output.name(),
             output,
@@ -335,6 +340,12 @@ impl<W: LayoutElement> Monitor<W> {
             view_size,
             working_area,
             workspaces,
+            overlay,
+            overlay_open: false,
+            overlay_backdrop: SolidColorBuffer::new(
+                view_size,
+                options.overlay.backdrop_color.to_array_premul(),
+            ),
             active_workspace_idx,
             previous_workspace_id: None,
             insert_hint: None,
@@ -405,7 +416,7 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     pub fn windows(&self) -> impl Iterator<Item = &W> {
-        self.workspaces.iter().flat_map(|ws| ws.windows())
+        self.all_workspaces().flat_map(|ws| ws.windows())
     }
 
     pub fn has_window(&self, window: &W::Id) -> bool {
@@ -1041,7 +1052,11 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     pub fn active_window(&self) -> Option<&W> {
-        self.active_workspace_ref().active_window()
+        if self.overlay_open {
+            self.overlay.active_window()
+        } else {
+            self.active_workspace_ref().active_window()
+        }
     }
 
     pub fn advance_animations(&mut self) {
@@ -1079,7 +1094,7 @@ impl<W: LayoutElement> Monitor<W> {
             None => (),
         }
 
-        for ws in &mut self.workspaces {
+        for ws in self.all_workspaces_mut() {
             ws.advance_animations();
         }
     }
@@ -1088,18 +1103,18 @@ impl<W: LayoutElement> Monitor<W> {
         self.workspace_switch
             .as_ref()
             .is_some_and(|s| s.is_animation_ongoing())
-            || self.workspaces.iter().any(|ws| ws.are_animations_ongoing())
+            || self.all_workspaces().any(|ws| ws.are_animations_ongoing())
     }
 
     pub fn are_transitions_ongoing(&self) -> bool {
         self.workspace_switch.is_some()
-            || self
-                .workspaces
-                .iter()
-                .any(|ws| ws.are_transitions_ongoing())
+            || self.all_workspaces().any(|ws| ws.are_transitions_ongoing())
     }
 
     pub fn update_render_elements(&mut self, is_active: bool) {
+        self.overlay
+            .update_render_elements(is_active && self.overlay_open, RenderLayer::Normal);
+        let is_active = is_active && !self.overlay_open;
         let mut insert_hint_ws_geo = None;
         let insert_hint_ws_id = self
             .insert_hint
@@ -1214,7 +1229,7 @@ impl<W: LayoutElement> Monitor<W> {
             }
         }
 
-        for ws in &mut self.workspaces {
+        for ws in self.all_workspaces_mut() {
             ws.update_config(options.clone());
         }
 
@@ -1223,6 +1238,7 @@ impl<W: LayoutElement> Monitor<W> {
 
         self.base_options = base_options;
         self.options = options;
+        self.update_overlay_backdrop();
     }
 
     pub fn update_layout_config(&mut self, layout_config: Option<niri_config::LayoutPart>) -> bool {
@@ -1237,7 +1253,7 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     pub fn update_shaders(&mut self) {
-        for ws in &mut self.workspaces {
+        for ws in self.all_workspaces_mut() {
             ws.update_shaders();
         }
 
@@ -1248,7 +1264,9 @@ impl<W: LayoutElement> Monitor<W> {
         self.scale = self.output.current_scale();
         self.view_size = output_size(&self.output);
         self.working_area = compute_working_area(&self.output);
+        self.update_overlay_backdrop();
 
+        self.overlay.update_overlay_output_size();
         for ws in &mut self.workspaces {
             ws.update_output_size();
         }
@@ -1365,7 +1383,11 @@ impl<W: LayoutElement> Monitor<W> {
             return None;
         }
 
-        self.active_workspace_ref().active_window_visual_rectangle()
+        if self.overlay_open {
+            self.overlay.active_window_visual_rectangle()
+        } else {
+            self.active_workspace_ref().active_window_visual_rectangle()
+        }
     }
 
     fn workspace_size(&self, zoom: f64) -> Size<f64, Logical> {
@@ -1562,6 +1584,19 @@ impl<W: LayoutElement> Monitor<W> {
         &self,
         pos_within_output: Point<f64, Logical>,
     ) -> Option<(&Workspace<W>, Rectangle<f64, Logical>)> {
+        if self.overlay_open {
+            let geo = Rectangle::from_size(self.view_size);
+            return geo
+                .contains(pos_within_output)
+                .then_some((&self.overlay, geo));
+        }
+        self.normal_workspace_under(pos_within_output)
+    }
+
+    pub(super) fn normal_workspace_under(
+        &self,
+        pos_within_output: Point<f64, Logical>,
+    ) -> Option<(&Workspace<W>, Rectangle<f64, Logical>)> {
         let (ws, geo) = self.workspaces_with_render_geo().find_map(|(ws, geo)| {
             // Extend width to entire output.
             let loc = Point::from((0., geo.loc.y));
@@ -1577,6 +1612,11 @@ impl<W: LayoutElement> Monitor<W> {
         &self,
         pos_within_output: Point<f64, Logical>,
     ) -> Option<&Workspace<W>> {
+        if self.overlay_open {
+            return self
+                .workspace_under(pos_within_output)
+                .map(|(workspace, _)| workspace);
+        }
         self.workspaces_with_render_geo()
             .find_map(|(ws, geo)| geo.contains(pos_within_output).then_some(ws))
     }
@@ -1584,7 +1624,7 @@ impl<W: LayoutElement> Monitor<W> {
     pub fn window_under(&self, pos_within_output: Point<f64, Logical>) -> Option<(&W, HitType)> {
         let (ws, geo) = self.workspace_under(pos_within_output)?;
 
-        if self.overview_progress.is_some() {
+        if !self.overlay_open && self.overview_progress.is_some() {
             let zoom = self.overview_zoom();
             let pos_within_workspace = (pos_within_output - geo.loc).downscale(zoom);
             let (win, hit) = ws.window_under(pos_within_workspace)?;
@@ -1598,7 +1638,7 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     pub fn resize_edges_under(&self, pos_within_output: Point<f64, Logical>) -> Option<ResizeEdge> {
-        if self.overview_progress.is_some() {
+        if !self.overlay_open && self.overview_progress.is_some() {
             return None;
         }
 
@@ -2214,7 +2254,7 @@ impl<W: LayoutElement> Monitor<W> {
             }
         }
 
-        for workspace in &self.workspaces {
+        for workspace in self.all_workspaces() {
             assert_eq!(self.clock, workspace.clock);
 
             assert_eq!(
@@ -2226,7 +2266,12 @@ impl<W: LayoutElement> Monitor<W> {
                 workspace.scale().fractional_scale()
             );
             assert_eq!(self.view_size, workspace.view_size());
-            assert_eq!(self.working_area, workspace.working_area());
+            let working_area = if workspace.id() == self.overlay.id() {
+                Rectangle::from_size(self.view_size)
+            } else {
+                self.working_area
+            };
+            assert_eq!(working_area, workspace.working_area());
 
             assert_eq!(
                 workspace.base_options, self.options,

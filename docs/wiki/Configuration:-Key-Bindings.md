@@ -599,3 +599,15 @@ binds {
     Mod+Ctrl+C { move-window-to-new-workspace-below "chat" focus=false; }
 }
 ```
+
+### Overlay actions
+
+- `toggle-overlay`, `open-overlay`, and `close-overlay` control visibility on all monitors.
+- `toggle-window-overlay` sends the focused window to the overlay or returns it to the active workspace. Returning a window closes the overlay and focuses the window.
+
+```kdl
+binds {
+    Mod+D { toggle-overlay; }
+    Mod+Shift+D { toggle-window-overlay; }
+}
+```

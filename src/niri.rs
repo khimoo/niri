@@ -419,6 +419,7 @@ pub struct Niri {
     /// taking grabs into account is expected, because we pass the information to pointer.motion()
     /// which passes it down through grabs, which decide what to do with it as they see fit.
     pub pointer_contents: PointContents,
+    pub(crate) overlay_backdrop_press: Option<crate::overlay::BackdropPress>,
     pub pointer_visibility: PointerVisibility,
     pub pointer_inactivity_timer: Option<RegistrationToken>,
     /// Whether the pointer inactivity timer got reset this event loop iteration.
@@ -615,6 +616,7 @@ pub struct PointContents {
     pub hot_corner: bool,
     // Point is over the overview.
     pub overview: bool,
+    pub overlay_backdrop: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1185,6 +1187,7 @@ impl State {
     /// Focus a specific window, taking care of a potential active output change and cursor
     /// warp.
     pub fn focus_window(&mut self, window: &Window) {
+        let overlay_was_open = self.niri.layout.is_overlay_open();
         let active_output = self.niri.layout.active_output().cloned();
 
         self.niri.layout.activate_window(window);
@@ -1194,7 +1197,7 @@ impl State {
             if !self.maybe_warp_cursor_to_focus_centered() {
                 self.move_cursor_to_output(&new_active.unwrap());
             }
-        } else {
+        } else if !overlay_was_open && !self.niri.layout.is_overlay_open() {
             self.maybe_warp_cursor_to_focus();
         }
 
@@ -1432,7 +1435,11 @@ impl State {
 
             let mut surface = grab_on_layer(Layer::Overlay);
 
-            if mon.render_above_top_layer() {
+            if self.niri.layout.is_overlay_open() {
+                surface = surface
+                    .or_else(|| focus_on_layer(Layer::Overlay))
+                    .or_else(layout_focus);
+            } else if mon.render_above_top_layer() {
                 surface = surface.or_else(|| focus_on_layer(Layer::Overlay));
                 surface = surface.or_else(layout_focus);
                 surface = surface.or_else(|| focus_on_layer(Layer::Background));
@@ -3015,6 +3022,7 @@ impl Niri {
             dnd_icon: None,
             outputs_overlapping_pointer: Vec::new(),
             pointer_contents: PointContents::default(),
+            overlay_backdrop_press: None,
             pointer_visibility: PointerVisibility::Visible,
             pointer_inactivity_timer: None,
             pointer_inactivity_timer_got_reset: false,
@@ -3931,7 +3939,10 @@ impl Niri {
 
         // When rendering above the top layer, we put the regular monitor elements first.
         // Otherwise, we will render all layer-shell pop-ups and the top layer on top.
-        if mon.render_above_top_layer() {
+        if self.layout.is_overlay_open() {
+            under = under.or_else(window_under);
+            rv.overlay_backdrop = under.is_none();
+        } else if mon.render_above_top_layer() {
             under = under
                 .or_else(interactive_moved_window_under)
                 .or_else(window_under)
@@ -4996,6 +5007,7 @@ impl Niri {
         // The overlay layer elements go next.
         push_popups_from_layer!(Layer::Overlay);
         push_normal_from_layer!(Layer::Overlay);
+        mon.render_overlay(ctx.r(), push);
 
         // When rendering above the top layer, we put the regular monitor elements first.
         // Otherwise, we will render all layer-shell pop-ups and the top layer on top.
@@ -7926,6 +7938,7 @@ niri_render_elements! {
 niri_render_elements! {
     OutputRenderElements<R> => {
         Monitor = MonitorRenderElement<R>,
+        OverlayWorkspace = crate::layout::workspace::WorkspaceRenderElement<R>,
         RescaledTile = RescaleRenderElement<TileRenderElement<R>>,
         LayerSurface = LayerSurfaceRenderElement<R>,
         RelocatedLayerSurface = CropRenderElement<RelocateRenderElement<RescaleRenderElement<

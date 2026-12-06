@@ -527,7 +527,7 @@ impl XdgShellHandler for State {
 
                     let ws = mon
                         .map(|mon| mon.active_workspace_ref())
-                        .or_else(|| self.niri.layout.active_workspace());
+                        .or_else(|| self.niri.layout.active_normal_workspace());
 
                     if let Some(ws) = ws {
                         // If the window is pending fullscreen, then this will do nothing. But
@@ -626,7 +626,7 @@ impl XdgShellHandler for State {
                         .and_then(|name| mon.map(|mon| mon.find_named_workspace(name)))
                         .unwrap_or_else(|| {
                             mon.map(|mon| mon.active_workspace_ref())
-                                .or_else(|| self.niri.layout.active_workspace())
+                                .or_else(|| self.niri.layout.active_normal_workspace())
                         });
 
                     if let Some(ws) = ws {
@@ -743,7 +743,7 @@ impl XdgShellHandler for State {
 
                     let ws = mon
                         .map(|mon| mon.active_workspace_ref())
-                        .or_else(|| self.niri.layout.active_workspace());
+                        .or_else(|| self.niri.layout.active_normal_workspace());
 
                     if let Some(ws) = ws {
                         toplevel.with_pending_state(|state| {
@@ -837,7 +837,7 @@ impl XdgShellHandler for State {
                         .and_then(|name| mon.map(|mon| mon.find_named_workspace(name)))
                         .unwrap_or_else(|| {
                             mon.map(|mon| mon.active_workspace_ref())
-                                .or_else(|| self.niri.layout.active_workspace())
+                                .or_else(|| self.niri.layout.active_normal_workspace())
                         });
 
                     if let Some(ws) = ws {
@@ -1176,13 +1176,23 @@ impl State {
         let is_floating = rules.compute_open_floating(toplevel);
 
         // Tell the surface the preferred size and bounds for its likely output.
-        let ws = rules
-            .open_on_workspace
-            .as_deref()
-            .and_then(|name| mon.map(|mon| mon.find_named_workspace(name)))
-            .unwrap_or_else(|| {
-                mon.map(|mon| mon.active_workspace_ref())
-                    .or_else(|| self.niri.layout.active_workspace())
+        let ws = self
+            .niri
+            .layout
+            .overlay_for_initial_configure(
+                mon,
+                toplevel.parent().as_ref(),
+                rules.open_in_overlay == Some(true),
+            )
+            .or_else(|| {
+                rules
+                    .open_on_workspace
+                    .as_deref()
+                    .and_then(|name| mon.map(|mon| mon.find_named_workspace(name)))
+                    .unwrap_or_else(|| {
+                        mon.map(|mon| mon.active_workspace_ref())
+                            .or_else(|| self.niri.layout.active_normal_workspace())
+                    })
             });
 
         let mut is_pending_maximized = false;

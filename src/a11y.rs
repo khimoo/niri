@@ -117,7 +117,7 @@ impl Niri {
         let _span = tracy_client::span!("refresh_a11y");
 
         let mut announcement = None;
-        let ws_id = self.layout.active_workspace().map(|ws| ws.id());
+        let ws_id = self.layout.active_normal_workspace().map(|ws| ws.id());
         if let Some(ws_id) = ws_id {
             if self.a11y.workspace_id != Some(ws_id) {
                 let (_, idx, ws) = self
