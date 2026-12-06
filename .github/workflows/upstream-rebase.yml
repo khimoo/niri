@@ -1,0 +1,178 @@
+name: Upstream rebase
+
+on:
+  schedule:
+    - cron: '0 3 * * 1' # Monday 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Upstream tag to rebase onto (defaults to the newest v* tag)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: upstream-rebase
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/niri-wm/niri.git
+  BASE_BRANCH: overlay
+  ISSUE_LABEL: upstream-rebase
+  DEPS_APT: curl gcc clang libudev-dev libgbm-dev libxkbcommon-dev libegl1-mesa-dev libwayland-dev libinput-dev libdbus-1-dev libsystemd-dev libseat-dev libpipewire-0.3-dev libpango1.0-dev libdisplay-info-dev libadwaita-1-dev
+
+jobs:
+  rebase:
+    runs-on: ubuntu-24.04
+    env:
+      # GITHUB_TOKEN cannot push commits that touch .github/workflows, and PRs it opens do not
+      # trigger CI. A PAT in REBASE_TOKEN (contents, pull requests, issues, workflows) avoids both.
+      GH_TOKEN: ${{ secrets.REBASE_TOKEN || github.token }}
+      INPUT_TARGET: ${{ inputs.target }}
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          fetch-depth: 0
+          show-progress: false
+          token: ${{ secrets.REBASE_TOKEN || github.token }}
+
+      - name: Pick target tag
+        id: target
+        run: |
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream '+refs/tags/v*:refs/tags/v*'
+
+          target="$INPUT_TARGET"
+          if [ -z "$target" ]; then
+            target=$(git tag --list 'v*' --sort=-version:refname | head -n 1)
+          fi
+
+          if ! git rev-parse --verify --quiet "refs/tags/$target^{commit}" >/dev/null; then
+            echo "::error::Tag '$target' not found upstream"
+            exit 1
+          fi
+
+          if git merge-base --is-ancestor "refs/tags/$target" HEAD; then
+            echo "$target is already an ancestor of $BASE_BRANCH, nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "tag=$target" >> "$GITHUB_OUTPUT"
+          echo "branch=auto-rebase/$target" >> "$GITHUB_OUTPUT"
+
+      - name: Rebase
+        id: rebase
+        if: steps.target.outputs.skip == 'false'
+        env:
+          TAG: ${{ steps.target.outputs.tag }}
+          BRANCH: ${{ steps.target.outputs.branch }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -B "$BRANCH"
+
+          if git rebase "refs/tags/$TAG" > rebase.log 2>&1; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "### Conflicting files"
+              echo '```'
+              git diff --name-only --diff-filter=U
+              echo '```'
+              echo "### Stopped at"
+              echo '```'
+              git log -1 --format='%h %s' REBASE_HEAD 2>/dev/null || true
+              git status --short --branch | head -n 50
+              echo '```'
+              echo "### git rebase output"
+              echo '```'
+              tail -n 60 rebase.log
+              echo '```'
+            } > failure.md
+            git rebase --abort
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install dependencies
+        if: steps.rebase.outputs.ok == 'true'
+        run: |
+          sudo apt-get update -y
+          read -ra deps <<< "$DEPS_APT"
+          sudo apt-get install -y "${deps[@]}"
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.rebase.outputs.ok == 'true'
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.rebase.outputs.ok == 'true'
+
+      - name: Test
+        id: test
+        if: steps.rebase.outputs.ok == 'true'
+        run: |
+          set -o pipefail
+          if cargo test --workspace -- --skip=::egl 2>&1 | tee test.log; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "### cargo test --workspace -- --skip=::egl"
+              echo '```'
+              grep -E '^(test .* FAILED|failures:|    [a-z_:]+$|error(\[E[0-9]+\])?:)' test.log | head -n 80
+              echo '```'
+              echo "### Log tail"
+              echo '```'
+              tail -n 80 test.log
+              echo '```'
+            } > failure.md
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or update pull request
+        if: steps.test.outputs.ok == 'true'
+        env:
+          TAG: ${{ steps.target.outputs.tag }}
+          BRANCH: ${{ steps.target.outputs.branch }}
+        run: |
+          git push --force origin "$BRANCH"
+
+          body="Rebased \`$BASE_BRANCH\` onto upstream \`$TAG\`. \`cargo test --workspace -- --skip=::egl\` passed in [run $GITHUB_RUN_ID]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+          pr=$(gh pr list --head "$BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[0].number')
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --body "$body"
+          else
+            gh pr create --head "$BRANCH" --base "$BASE_BRANCH" \
+              --title "chore: rebase $BASE_BRANCH onto upstream $TAG" --body "$body"
+          fi
+
+      - name: Open or update failure issue
+        if: steps.rebase.outputs.ok == 'false' || steps.test.outputs.ok == 'false'
+        env:
+          TAG: ${{ steps.target.outputs.tag }}
+          STAGE: ${{ steps.rebase.outputs.ok == 'false' && 'rebase' || 'tests' }}
+        run: |
+          gh label create "$ISSUE_LABEL" --color D93F0B \
+            --description 'Automatic upstream rebase failed' 2>/dev/null || true
+
+          title="Upstream rebase onto $TAG failed ($STAGE)"
+          {
+            echo "Automatic rebase of \`$BASE_BRANCH\` onto upstream \`$TAG\` failed at the **$STAGE** stage."
+            echo
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            cat failure.md
+          } > issue.md
+
+          issue=$(gh issue list --label "$ISSUE_LABEL" --state open --json number --jq '.[0].number')
+          if [ -n "$issue" ]; then
+            gh issue edit "$issue" --title "$title" --body-file issue.md
+            gh issue comment "$issue" --body "Failed again for \`$TAG\` at the $STAGE stage: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          else
+            gh issue create --title "$title" --label "$ISSUE_LABEL" --body-file issue.md
+          fi
