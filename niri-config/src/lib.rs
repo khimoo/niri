@@ -666,6 +666,50 @@ mod tests {
     }
 
     #[test]
+    fn parse_recent_windows_overlay_scope() {
+        let config = do_parse(
+            r#"
+            recent-windows {
+                binds {
+                    Mod+Tab { next-window scope="overlay"; }
+                    Mod+Shift+Tab { previous-window scope="overlay"; }
+                }
+            }
+            "#,
+        );
+        let action_for = |modifiers| {
+            config
+                .recent_windows
+                .binds
+                .iter()
+                .find(|bind| {
+                    bind.key
+                        == Key {
+                            trigger: Trigger::Keysym(Keysym::Tab),
+                            modifiers,
+                        }
+                })
+                .map(|bind| bind.action.clone())
+        };
+        assert_eq!(
+            action_for(Modifiers::COMPOSITOR),
+            Some(BoundAction::Press(Action::MruAdvance {
+                direction: MruDirection::Forward,
+                scope: Some(MruScope::Overlay),
+                filter: Some(MruFilter::All),
+            }))
+        );
+        assert_eq!(
+            action_for(Modifiers::COMPOSITOR | Modifiers::SHIFT),
+            Some(BoundAction::Press(Action::MruAdvance {
+                direction: MruDirection::Backward,
+                scope: Some(MruScope::Overlay),
+                filter: Some(MruFilter::All),
+            }))
+        );
+    }
+
+    #[test]
     fn can_create_default_config() {
         let _ = Config::load_default();
     }

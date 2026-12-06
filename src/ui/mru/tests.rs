@@ -9,6 +9,7 @@ fn create_thumbnail() -> Thumbnail {
         timestamp: None,
         on_current_output: false,
         on_current_workspace: false,
+        is_in_overlay: false,
         app_id: None,
         size: Size::new(100, 100),
         clock: Clock::with_time(Duration::ZERO),
@@ -42,6 +43,7 @@ fn arbitrary_scope() -> impl Strategy<Value = MruScope> {
         Just(MruScope::All),
         Just(MruScope::Output),
         Just(MruScope::Workspace),
+        Just(MruScope::Overlay),
     ]
 }
 
@@ -59,12 +61,14 @@ prop_compose! {
         timestamp: Option<Duration>,
         on_current_output: bool,
         on_current_workspace: bool,
+        is_in_overlay: bool,
         app_id in arbitrary_app_id(),
     ) -> Thumbnail {
         let mut thumbnail = create_thumbnail();
         thumbnail.timestamp = timestamp;
         thumbnail.on_current_workspace = on_current_workspace;
         thumbnail.on_current_output = on_current_output;
+        thumbnail.is_in_overlay = is_in_overlay;
         thumbnail.app_id = app_id;
         thumbnail
     }
@@ -74,13 +78,14 @@ prop_compose! {
     fn arbitrary_mru()(
         thumbnails in proptest::collection::vec(arbitrary_thumbnail(), 1..10),
     ) -> WindowMru {
-        let current_id = thumbnails.first().map(|t| t.id);
-        WindowMru {
+        let mut mru = WindowMru {
             thumbnails,
-            current_id,
+            current_id: None,
             scope: MruScope::All,
             app_id_filter: None,
-        }
+        };
+        mru.current_id = mru.first_id();
+        mru
     }
 }
 

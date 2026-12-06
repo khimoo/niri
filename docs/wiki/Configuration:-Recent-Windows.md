@@ -151,6 +151,19 @@ They can optionally have the following properties:
 
 - `filter="app-id"`: filters the switcher to the windows of the currently selected application, as determined by the Wayland app ID.
 - `scope="all"`, `scope="output"`, `scope="workspace"`: sets the pre-selected scope when this bind is used to open the recent windows switcher.
+- `scope="overlay"`: switches between the windows of the [overlay](./Configuration:-Miscellaneous.md#overlay) on every output instead of the normal windows.
+  The other scopes never show overlay windows.
+  When the overlay is closed, the first press selects the most recently used overlay window, and confirming it opens the overlay.
+  A bind without `scope` keeps using the last normal scope.
+
+```kdl
+recent-windows {
+    binds {
+        Mod+Tab       { next-window     scope="overlay"; }
+        Mod+Shift+Tab { previous-window scope="overlay"; }
+    }
+}
+```
 
 ```kdl
 recent-windows {

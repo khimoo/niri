@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use niri_config::recent_windows::{MruDirection, MruScope};
 use niri_config::{Action, Config};
 use niri_ipc::state::{EventStreamState, EventStreamStatePart as _};
@@ -17,6 +15,9 @@ use crate::window::mapped::MappedId;
 
 const CONFIG: &str = r#"
     animations { off; }
+    recent-windows {
+        debounce-ms 0
+    }
     overlay {
         default-focus-app-id "overlay-hub"
     }
@@ -255,31 +256,120 @@ fn ipc_overlay_events_track_implicit_close_and_initial_state() {
     assert!(!replica.overlay.is_open);
 }
 
-#[test]
-fn recent_windows_cycles_only_normal_windows() {
+/// Maps two normal and two overlay windows and leaves the overlay open with focus history
+/// `normal-one`, `normal-two`, `overlay-hub` (on the second output), `overlay-local`.
+fn setup_recent_windows() -> Fixture {
     let (mut fixture, client) = setup();
     map(&mut fixture, client, "normal-one");
     map(&mut fixture, client, "normal-two");
     map(&mut fixture, client, "overlay-local");
+    map(&mut fixture, client, "overlay-hub");
     act(&mut fixture, Action::OpenOverlay);
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("overlay-hub"));
+    let local = window_id(&mut fixture, "overlay-local");
+    act(&mut fixture, Action::FocusWindow(local.get()));
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("overlay-local"));
+    fixture
+}
 
-    let expected = HashSet::from([
-        window_id(&mut fixture, "normal-one"),
-        window_id(&mut fixture, "normal-two"),
-    ]);
-    let mut seen = HashSet::new();
-    for _ in 0..3 {
-        act(
-            &mut fixture,
-            Action::MruAdvance {
-                direction: MruDirection::Forward,
-                scope: Some(MruScope::All),
-                filter: None,
-            },
-        );
-        seen.insert(fixture.niri().window_mru_ui.current_window_id().unwrap());
-    }
-    assert_eq!(seen, expected);
+fn mru_next(fixture: &mut Fixture, scope: Option<MruScope>) -> MappedId {
+    act(
+        fixture,
+        Action::MruAdvance {
+            direction: MruDirection::Forward,
+            scope,
+            filter: None,
+        },
+    );
+    fixture.niri().window_mru_ui.current_window_id().unwrap()
+}
+
+fn assert_mru_sequence(fixture: &mut Fixture, scope: Option<MruScope>, expected: &[&str]) {
+    let expected: Vec<_> = expected.iter().map(|app| window_id(fixture, app)).collect();
+    let actual: Vec<_> = expected.iter().map(|_| mru_next(fixture, scope)).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn alt_tab_with_overlay_open_selects_most_recent_normal_window_and_closes_overlay() {
+    let mut fixture = setup_recent_windows();
+
+    assert_mru_sequence(
+        &mut fixture,
+        None,
+        &["normal-two", "normal-one", "normal-two"],
+    );
+    act(&mut fixture, Action::MruConfirm);
+
+    assert!(!fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal-two"));
+}
+
+#[test]
+fn alt_tab_with_overlay_closed_cycles_only_normal_windows() {
+    let mut fixture = setup_recent_windows();
+    act(&mut fixture, Action::CloseOverlay);
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal-two"));
+
+    assert_mru_sequence(
+        &mut fixture,
+        Some(MruScope::All),
+        &["normal-one", "normal-two", "normal-one"],
+    );
+    act(&mut fixture, Action::MruConfirm);
+
+    assert!(!fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal-one"));
+}
+
+#[test]
+fn mod_tab_with_overlay_open_cycles_overlay_windows_across_outputs() {
+    let mut fixture = setup_recent_windows();
+
+    assert_mru_sequence(
+        &mut fixture,
+        Some(MruScope::Overlay),
+        &["overlay-hub", "overlay-local", "overlay-hub"],
+    );
+    act(&mut fixture, Action::MruConfirm);
+
+    assert!(fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("overlay-hub"));
+}
+
+#[test]
+fn mod_tab_with_overlay_closed_selects_most_recent_overlay_window_first() {
+    let mut fixture = setup_recent_windows();
+    act(&mut fixture, Action::CloseOverlay);
+
+    assert_mru_sequence(
+        &mut fixture,
+        Some(MruScope::Overlay),
+        &["overlay-local", "overlay-hub"],
+    );
+    act(&mut fixture, Action::MruConfirm);
+
+    assert!(fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("overlay-hub"));
+}
+
+#[test]
+fn alt_tab_after_mod_tab_keeps_the_previous_normal_scope() {
+    let mut fixture = setup_recent_windows();
+    act(&mut fixture, Action::CloseOverlay);
+
+    mru_next(&mut fixture, Some(MruScope::Workspace));
+    act(&mut fixture, Action::MruCancel);
+    mru_next(&mut fixture, Some(MruScope::Overlay));
+    act(&mut fixture, Action::MruCancel);
+    mru_next(&mut fixture, None);
+    assert_eq!(fixture.niri().window_mru_ui.scope(), MruScope::Workspace);
+    act(&mut fixture, Action::MruCancel);
+
+    mru_next(&mut fixture, Some(MruScope::Overlay));
+    act(&mut fixture, Action::MruConfirm);
+    assert!(fixture.niri().layout.is_overlay_open());
+    assert_mru_sequence(&mut fixture, None, &["normal-two", "normal-one"]);
 }
 
 #[test]

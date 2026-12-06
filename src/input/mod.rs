@@ -1263,6 +1263,7 @@ impl State {
                         MruScope::Workspace => layout
                             .active_workspace()
                             .is_some_and(|ws| ws.has_window(&win.window)),
+                        MruScope::Overlay => layout.is_overlay_window(&win.window),
                     })
                     .filter(|(_, win)| {
                         current_app_id
@@ -2725,11 +2726,11 @@ impl State {
                     self.niri.mru_apply_keyboard_commit();
 
                     let config = self.niri.config.borrow();
-                    let scope = scope.unwrap_or(self.niri.window_mru_ui.scope());
+                    let scope = scope.unwrap_or(self.niri.window_mru_ui.default_scope());
 
                     let mut wmru = WindowMru::new(&self.niri);
+                    wmru.set_scope(scope);
                     if !wmru.is_empty() {
-                        wmru.set_scope(scope);
                         if let Some(filter) = filter {
                             wmru.set_filter(filter);
                         }
@@ -2741,11 +2742,14 @@ impl State {
                                 output.clone(),
                             );
 
-                            // Only select the *next* window if some window (which should be the
-                            // first one) is already focused. If nothing is focused, keep the first
-                            // window (which is logically the "previously selected" one).
-                            let keep_first = direction == MruDirection::Forward
-                                && self.niri.layout.focus().is_none();
+                            // Only select the *next* window if the first one is already focused.
+                            // Otherwise, keep the first window, which is logically the "previously
+                            // selected" one. This is the case when nothing is focused, or when the
+                            // focus is on the other side of the overlay from the scope.
+                            let first_is_focused = self.niri.layout.focus().map(|w| w.id())
+                                == self.niri.window_mru_ui.current_window_id();
+                            let keep_first =
+                                direction == MruDirection::Forward && !first_is_focused;
                             if !keep_first {
                                 self.niri.window_mru_ui.advance(direction, None);
                             }

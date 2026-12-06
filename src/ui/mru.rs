@@ -133,7 +133,7 @@ enum UiState {
         anim: Animation,
     },
     Closed {
-        /// Scope used when the UI was last opened.
+        /// Normal scope used when the UI was last opened.
         previous_scope: MruScope,
     },
 }
@@ -160,6 +160,9 @@ struct Inner {
 
     /// Output the UI was opened on.
     output: Output,
+
+    /// Normal scope to remember on close if the UI ends in the overlay scope.
+    previous_normal_scope: MruScope,
 
     /// Scope panel textures.
     scope_panel: RefCell<ScopePanel>,
@@ -212,6 +215,8 @@ struct Thumbnail {
     on_current_workspace: bool,
     /// Whether the window is on the current MRU output.
     on_current_output: bool,
+    /// Whether the window is in the overlay workspace of some output.
+    is_in_overlay: bool,
 
     /// Cached app ID of the window.
     ///
@@ -250,6 +255,7 @@ impl Thumbnail {
             timestamp: mapped.get_focus_timestamp(),
             on_current_output: false,
             on_current_workspace: false,
+            is_in_overlay: false,
             app_id,
             size: mapped.size(),
             clock,
@@ -595,21 +601,32 @@ impl WindowMru {
                 thumbnails.push(thumbnail);
             }
         }
+        for mapped in niri.layout.overlay_windows() {
+            let mut thumbnail = Thumbnail::from_mapped(mapped, niri.clock.clone(), config);
+            thumbnail.is_in_overlay = true;
+            thumbnails.push(thumbnail);
+        }
 
         thumbnails
             .sort_by(|Thumbnail { timestamp: t1, .. }, Thumbnail { timestamp: t2, .. }| t2.cmp(t1));
 
-        let current_id = thumbnails.first().map(|t| t.id);
-        Self {
+        let mut rv = Self {
             thumbnails,
-            current_id,
+            current_id: None,
             scope: MruScope::All,
             app_id_filter: None,
-        }
+        };
+        rv.current_id = rv.first_id();
+        rv
     }
 
+    /// Whether there are no windows on the layer that the current scope switches between.
+    ///
+    /// Normal scopes still open on an empty workspace or output, since the user can switch to a
+    /// wider normal scope from there.
     pub fn is_empty(&self) -> bool {
-        self.thumbnails.is_empty()
+        let overlay = self.scope == MruScope::Overlay;
+        !self.thumbnails.iter().any(|t| t.is_in_overlay == overlay)
     }
 
     #[cfg(test)]
@@ -827,9 +844,10 @@ impl WindowMru {
 
 fn matches(scope: MruScope, app_id_filter: Option<&str>, thumbnail: &Thumbnail) -> bool {
     let x = match scope {
-        MruScope::All => true,
-        MruScope::Output => thumbnail.on_current_output,
-        MruScope::Workspace => thumbnail.on_current_workspace,
+        MruScope::All => !thumbnail.is_in_overlay,
+        MruScope::Output => !thumbnail.is_in_overlay && thumbnail.on_current_output,
+        MruScope::Workspace => !thumbnail.is_in_overlay && thumbnail.on_current_workspace,
+        MruScope::Overlay => thumbnail.is_in_overlay,
     };
     if !x {
         return false;
@@ -933,6 +951,7 @@ impl WindowMruUi {
 
         let open_delay = self.config.borrow().recent_windows.open_delay_ms;
         let open_delay = Duration::from_millis(u64::from(open_delay));
+        let previous_normal_scope = self.default_scope();
 
         let mut inner = Inner {
             wmru,
@@ -942,6 +961,7 @@ impl WindowMruUi {
             clock,
             config: self.config.clone(),
             output,
+            previous_normal_scope,
             scope_panel: Default::default(),
             backdrop_buffers: Default::default(),
             offscreen: OffscreenBuffer::default(),
@@ -975,7 +995,7 @@ impl WindowMruUi {
             let UiState::Closed { previous_scope } = &mut self.state else {
                 unreachable!()
             };
-            *previous_scope = inner.wmru.scope;
+            *previous_scope = inner.normal_scope();
             return response;
         }
 
@@ -1018,11 +1038,11 @@ impl WindowMruUi {
 
         let scope = inner.wmru.scope;
         let scope = SCOPE_CYCLE
-            .into_iter()
-            .cycle()
-            .skip_while(|s| *s != scope)
-            .nth(1)
-            .unwrap();
+            .iter()
+            .position(|s| *s == scope)
+            .map_or(SCOPE_CYCLE[0], |idx| {
+                SCOPE_CYCLE[(idx + 1) % SCOPE_CYCLE.len()]
+            });
         self.set_scope(scope);
     }
 
@@ -1064,6 +1084,14 @@ impl WindowMruUi {
         match &self.state {
             UiState::Closed { previous_scope, .. } => *previous_scope,
             UiState::Open(inner) | UiState::Closing { inner, .. } => inner.wmru.scope,
+        }
+    }
+
+    /// Scope for opening the UI with a bind that doesn't set one.
+    pub fn default_scope(&self) -> MruScope {
+        match &self.state {
+            UiState::Closed { previous_scope, .. } => *previous_scope,
+            UiState::Open(inner) | UiState::Closing { inner, .. } => inner.normal_scope(),
         }
     }
 
@@ -1196,7 +1224,7 @@ impl WindowMruUi {
             UiState::Closing { inner, anim } => {
                 if anim.is_done() {
                     self.state = UiState::Closed {
-                        previous_scope: inner.wmru.scope,
+                        previous_scope: inner.normal_scope(),
                     };
                     return;
                 }
@@ -1233,6 +1261,7 @@ impl WindowMruUi {
             MruScope::All => "all",
             MruScope::Output => "output",
             MruScope::Workspace => "workspace",
+            MruScope::Overlay => "overlay",
         };
         format!("Scope {scope}")
     }
@@ -1258,6 +1287,13 @@ fn compute_view_offset(cur_x: f64, working_width: f64, new_col_x: f64, new_col_w
 }
 
 impl Inner {
+    fn normal_scope(&self) -> MruScope {
+        match self.wmru.scope {
+            MruScope::Overlay => self.previous_normal_scope,
+            scope => scope,
+        }
+    }
+
     fn update_config(&mut self) {
         self.freeze_view = false;
 
@@ -1718,7 +1754,7 @@ impl ScopePanel {
         self.textures
             .get_or_insert_with(|| generate_scope_panels(renderer, scale).ok())
             .as_ref()
-            .map(|x| x[scope as usize].clone())
+            .and_then(|x| x.get(scope as usize).cloned())
     }
 }
 
@@ -1745,6 +1781,7 @@ fn generate_scope_panels(
                 MruScope::All => format!("{span_shortcut}A{span_shortcut_end}ll"),
                 MruScope::Output => format!("{span_shortcut}O{span_shortcut_end}utput"),
                 MruScope::Workspace => format!("{span_shortcut}W{span_shortcut_end}orkspace"),
+                MruScope::Overlay => unreachable!("the overlay scope has no panel"),
             };
             buf.push_str(&text);
             if scope as usize != idx {

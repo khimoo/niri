@@ -55,6 +55,11 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    pub fn overlay_windows(&self) -> impl Iterator<Item = &W> + '_ {
+        self.monitors()
+            .flat_map(|monitor| monitor.overlay.windows())
+    }
+
     pub(super) fn all_workspaces(
         &self,
     ) -> impl Iterator<Item = (Option<&Monitor<W>>, bool, &Workspace<W>)> + '_ {
