@@ -7,8 +7,8 @@ use anyhow::{anyhow, bail, Context};
 use niri_config::OutputName;
 use niri_ipc::socket::Socket;
 use niri_ipc::{
-    Action, Cast, CastKind, CastTarget, Event, KeyboardLayouts, LogicalOutput, Mode, Output,
-    OutputConfigChanged, Overview, Request, Response, Transform, Window, WindowLayout,
+    Action, Cast, CastKind, CastTarget, ColumnDisplay, Event, KeyboardLayouts, LogicalOutput, Mode,
+    Output, OutputConfigChanged, Overview, Request, Response, Transform, Window, WindowLayout,
 };
 use serde_json::json;
 
@@ -750,6 +750,9 @@ fn print_window(window: &Window) {
         "  Is in overlay: {}",
         if window.is_in_overlay { "yes" } else { "no" }
     );
+    if let Some(output) = &window.overlay_output {
+        println!("  Overlay output: \"{output}\"");
+    }
 
     if let Some(pid) = window.pid {
         println!("  PID: {pid}");
@@ -769,6 +772,7 @@ fn print_window(window: &Window) {
         window_size,
         tile_pos_in_workspace_view,
         window_offset_in_tile,
+        column_display,
     } = window.layout;
 
     println!("  Layout:");
@@ -780,6 +784,14 @@ fn print_window(window: &Window) {
 
     if let Some(pos) = pos_in_scrolling_layout {
         println!("    Scrolling position: column {}, tile {}", pos.0, pos.1);
+    }
+
+    if let Some(display) = column_display {
+        let display = match display {
+            ColumnDisplay::Normal => "normal",
+            ColumnDisplay::Tabbed => "tabbed",
+        };
+        println!("    Column display: {display}");
     }
 
     if let Some(pos) = tile_pos_in_workspace_view {

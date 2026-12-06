@@ -540,6 +540,7 @@ fn make_ipc_window(
     mapped: &Mapped,
     workspace_id: Option<u64>,
     is_in_overlay: bool,
+    overlay_output: Option<String>,
     layout: WindowLayout,
 ) -> niri_ipc::Window {
     with_toplevel_role(mapped.toplevel(), |role| niri_ipc::Window {
@@ -551,6 +552,7 @@ fn make_ipc_window(
         is_focused: mapped.is_focused(),
         is_floating: mapped.is_floating(),
         is_in_overlay,
+        overlay_output,
         is_urgent: mapped.is_urgent(),
         layout,
         focus_timestamp: mapped.get_focus_timestamp().map(Timestamp::from),
@@ -732,32 +734,46 @@ impl State {
         // Check for window changes.
         let mut seen = HashSet::new();
         let mut focused_id = None;
-        layout.with_windows(|mapped, _, ws_id, window_layout| {
+        layout.with_windows(|mapped, output, ws_id, window_layout| {
             let id = mapped.id().get();
             seen.insert(id);
             let workspace_id = ws_id.map(|id| id.get());
             let is_in_overlay = workspace_id.is_none() && layout.is_overlay_window(&mapped.window);
+            let overlay_output = is_in_overlay.then(|| output.map(|o| o.name())).flatten();
 
             if mapped.is_focused() {
                 focused_id = Some(id);
             }
 
             let Some(ipc_win) = state.windows.get(&id) else {
-                let window = make_ipc_window(mapped, workspace_id, is_in_overlay, window_layout);
+                let window = make_ipc_window(
+                    mapped,
+                    workspace_id,
+                    is_in_overlay,
+                    overlay_output,
+                    window_layout,
+                );
                 events.push(Event::WindowOpenedOrChanged { window });
                 return;
             };
 
             let mut changed = ipc_win.workspace_id != workspace_id
                 || ipc_win.is_floating != mapped.is_floating()
-                || ipc_win.is_in_overlay != is_in_overlay;
+                || ipc_win.is_in_overlay != is_in_overlay
+                || ipc_win.overlay_output != overlay_output;
 
             changed |= with_toplevel_role(mapped.toplevel(), |role| {
                 ipc_win.title != role.title || ipc_win.app_id != role.app_id
             });
 
             if changed {
-                let window = make_ipc_window(mapped, workspace_id, is_in_overlay, window_layout);
+                let window = make_ipc_window(
+                    mapped,
+                    workspace_id,
+                    is_in_overlay,
+                    overlay_output,
+                    window_layout,
+                );
                 events.push(Event::WindowOpenedOrChanged { window });
                 return;
             }

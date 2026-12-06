@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use niri_config::recent_windows::{MruDirection, MruScope};
 use niri_config::{Action, Config};
 use niri_ipc::state::{EventStreamState, EventStreamStatePart as _};
-use niri_ipc::Event;
+use niri_ipc::{ColumnDisplay, Event};
 use smithay::backend::input::InputTime;
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_toplevel;
 use smithay::utils::{Logical, Point};
@@ -526,4 +526,116 @@ fn clicking_overlay_window_under_top_layer_focuses_it() {
         focused_app(&mut fixture).as_deref(),
         Some("overlay-local-one")
     );
+}
+
+fn ipc_window(replica: &EventStreamState, app_id: &str) -> niri_ipc::Window {
+    replica
+        .windows
+        .windows
+        .values()
+        .find(|window| window.app_id.as_deref() == Some(app_id))
+        .cloned()
+        .unwrap()
+}
+
+fn apply_events(
+    replica: &mut EventStreamState,
+    events: &async_channel::Receiver<Event>,
+) -> Vec<Event> {
+    let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    for event in &events {
+        replica.apply(event.clone());
+    }
+    events
+}
+
+#[test]
+fn ipc_window_layout_reports_column_display() {
+    let (mut fixture, client) = setup();
+    let (initial, events) = fixture
+        .niri()
+        .ipc_server
+        .as_ref()
+        .unwrap()
+        .subscribe_for_test();
+    let mut replica = EventStreamState::default();
+    for event in initial {
+        replica.apply(event);
+    }
+
+    map(&mut fixture, client, "normal");
+    apply_events(&mut replica, &events);
+    let window = ipc_window(&replica, "normal");
+    assert_eq!(window.layout.column_display, Some(ColumnDisplay::Normal));
+
+    act(
+        &mut fixture,
+        Action::SetColumnDisplay(ColumnDisplay::Tabbed),
+    );
+    let sent = apply_events(&mut replica, &events);
+    assert!(sent.iter().any(|event| matches!(
+        event,
+        Event::WindowLayoutsChanged { changes }
+            if changes.iter().any(|(id, layout)| {
+                *id == window.id && layout.column_display == Some(ColumnDisplay::Tabbed)
+            })
+    )));
+
+    act(&mut fixture, Action::ToggleColumnTabbedDisplay);
+    apply_events(&mut replica, &events);
+    let layout = ipc_window(&replica, "normal").layout;
+    assert_eq!(layout.column_display, Some(ColumnDisplay::Normal));
+
+    act(&mut fixture, Action::MoveWindowToFloating);
+    apply_events(&mut replica, &events);
+    let window = ipc_window(&replica, "normal");
+    assert!(window.is_floating);
+    assert_eq!(window.layout.column_display, None);
+}
+
+#[test]
+fn ipc_window_reports_overlay_output() {
+    let (mut fixture, client) = setup();
+    let (initial, events) = fixture
+        .niri()
+        .ipc_server
+        .as_ref()
+        .unwrap()
+        .subscribe_for_test();
+    let mut replica = EventStreamState::default();
+    for event in initial {
+        replica.apply(event);
+    }
+
+    map(&mut fixture, client, "normal");
+    map(&mut fixture, client, "overlay-hub");
+    apply_events(&mut replica, &events);
+    assert_eq!(ipc_window(&replica, "normal").overlay_output, None);
+    let hub = ipc_window(&replica, "overlay-hub");
+    assert!(hub.is_in_overlay);
+    assert_eq!(hub.overlay_output.as_deref(), Some("headless-2"));
+
+    act(
+        &mut fixture,
+        Action::MoveWindowToMonitorById {
+            id: hub.id,
+            output: String::from("headless-1"),
+        },
+    );
+    let sent = apply_events(&mut replica, &events);
+    assert!(sent.iter().any(|event| matches!(
+        event,
+        Event::WindowOpenedOrChanged { window }
+            if window.id == hub.id && window.overlay_output.as_deref() == Some("headless-1")
+    )));
+    let hub = ipc_window(&replica, "overlay-hub");
+    assert!(hub.is_in_overlay);
+    assert_eq!(hub.overlay_output.as_deref(), Some("headless-1"));
+
+    act(&mut fixture, Action::FocusWindow(hub.id));
+    act(&mut fixture, Action::ToggleWindowOverlay);
+    apply_events(&mut replica, &events);
+    let hub = ipc_window(&replica, "overlay-hub");
+    assert!(!hub.is_in_overlay);
+    assert_eq!(hub.overlay_output, None);
 }

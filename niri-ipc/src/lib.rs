@@ -1661,6 +1661,11 @@ pub struct Window {
     /// Whether this window belongs to an overlay workspace, even when the overlay is closed.
     #[serde(default)]
     pub is_in_overlay: bool,
+    /// Connector name of the output whose overlay holds this window.
+    ///
+    /// Only set when `is_in_overlay` is `true`.
+    #[serde(default)]
+    pub overlay_output: Option<String>,
     /// Whether this window requests your attention.
     pub is_urgent: bool,
     /// Position- and size-related properties of the window.
@@ -1729,6 +1734,11 @@ pub struct WindowLayout {
     /// the distance from the corner of the black backdrop to the corner of the (centered) window
     /// contents.
     pub window_offset_in_tile: (f64, f64),
+    /// Display mode of the scrolling layout column this window is in.
+    ///
+    /// Only set for tiled windows, like `pos_in_scrolling_layout`.
+    #[serde(default)]
+    pub column_display: Option<ColumnDisplay>,
 }
 
 /// Output configuration change result.

@@ -2508,6 +2508,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                             // Our indices are 1-based, consistent with the actions.
                             pos_in_scrolling_layout: Some((col_idx + 1, tile_idx + 1)),
                             tile_pos_in_workspace_view: Some(pos.into()),
+                            column_display: Some(col.display_mode),
                             ..tile.ipc_layout_template()
                         };
 
