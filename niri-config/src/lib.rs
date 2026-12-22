@@ -719,6 +719,36 @@ mod tests {
     }
 
     #[test]
+    fn parse_overlay_window_move_binds() {
+        let config = do_parse(
+            r#"
+            binds {
+                Mod+T { toggle-window-overlay; }
+                Mod+Shift+T { toggle-window-overlay focus=false; }
+                Mod+O { move-window-to-overlay; }
+                Mod+Shift+O { move-window-to-overlay output="headless-2" focus=false; }
+            }
+            "#,
+        );
+        let actions: Vec<_> = config
+            .binds
+            .0
+            .iter()
+            .filter_map(|bind| match &bind.action {
+                BoundAction::Press(action) => Some(action),
+                _ => None,
+            })
+            .collect();
+        assert!(actions.contains(&&Action::ToggleWindowOverlay(true)));
+        assert!(actions.contains(&&Action::ToggleWindowOverlay(false)));
+        assert!(actions.contains(&&Action::MoveWindowToOverlay(None, true)));
+        assert!(actions.contains(&&Action::MoveWindowToOverlay(
+            Some("headless-2".to_owned()),
+            false
+        )));
+    }
+
+    #[test]
     fn parse_release_binds_for_supported_triggers() {
         // Keys and mouse buttons have release events, so release sections are supported.
         do_parse(

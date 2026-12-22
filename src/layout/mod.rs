@@ -2272,13 +2272,14 @@ impl<W: LayoutElement> Layout<W> {
         idx: usize,
         activate: ActivateWindow,
     ) {
-        if self.overlay_open || window.is_some_and(|window| self.is_overlay_window(window)) {
-            return;
-        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
             }
+        }
+
+        if self.move_overlay_window(window, None, Some(idx), activate) {
+            return;
         }
 
         let monitor = if let Some(window) = window {
@@ -3591,16 +3592,13 @@ impl<W: LayoutElement> Layout<W> {
         target_ws_idx: Option<usize>,
         activate: ActivateWindow,
     ) {
-        if target_ws_idx.is_some() && self.overlay_open {
-            return;
-        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
             }
         }
 
-        if self.move_overlay_window_to_output(window, output, activate) {
+        if self.move_overlay_window(window, Some(output), target_ws_idx, activate) {
             return;
         }
 

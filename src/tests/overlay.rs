@@ -1,5 +1,5 @@
 use niri_config::recent_windows::{MruDirection, MruScope};
-use niri_config::{Action, Config};
+use niri_config::{Action, Config, WorkspaceReference};
 use niri_ipc::state::{EventStreamState, EventStreamStatePart as _};
 use niri_ipc::{ColumnDisplay, Event};
 use smithay::backend::input::InputTime;
@@ -20,6 +20,9 @@ const CONFIG: &str = r#"
     }
     workspace "explicit" {
         open-on-output "headless-1"
+    }
+    workspace "other" {
+        open-on-output "headless-2"
     }
     window-rule {
         on-xdg-activate "focus"
@@ -287,11 +290,11 @@ fn ipc_window_overlay_membership_tracks_toggles() {
     map(&mut fixture, client, "normal");
     let id = expect_window("normal", false);
 
-    act(&mut fixture, Action::ToggleWindowOverlay);
+    act(&mut fixture, Action::ToggleWindowOverlay(true));
     assert_eq!(expect_window("normal", true), id);
 
     act(&mut fixture, Action::OpenOverlay);
-    act(&mut fixture, Action::ToggleWindowOverlay);
+    act(&mut fixture, Action::ToggleWindowOverlay(true));
     assert_eq!(expect_window("normal", false), id);
 }
 
@@ -477,16 +480,152 @@ fn explicit_workspace_mapping_closes_overlay_and_toggle_window_changes_placement
     assert_eq!(focused_app(&mut fixture).as_deref(), Some("explicit-one"));
     assert_overlay_window(&mut fixture, "explicit-one", false);
 
-    act(&mut fixture, Action::ToggleWindowOverlay);
-    assert!(!fixture.niri().layout.is_overlay_open());
-    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal-one"));
-    assert_overlay_window(&mut fixture, "explicit-one", true);
-    act(&mut fixture, Action::OpenOverlay);
+    act(&mut fixture, Action::ToggleWindowOverlay(true));
+    assert!(fixture.niri().layout.is_overlay_open());
     assert_eq!(focused_app(&mut fixture).as_deref(), Some("explicit-one"));
-    act(&mut fixture, Action::ToggleWindowOverlay);
+    assert_overlay_window(&mut fixture, "explicit-one", true);
+    act(&mut fixture, Action::ToggleWindowOverlay(true));
     assert!(!fixture.niri().layout.is_overlay_open());
     assert_eq!(focused_app(&mut fixture).as_deref(), Some("explicit-one"));
     assert_overlay_window(&mut fixture, "explicit-one", false);
+}
+
+#[test]
+fn toggle_window_overlay_focus_follows_and_focus_false_keeps_view() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "normal-one");
+    act(&mut fixture, Action::ToggleWindowOverlay(true));
+    assert!(fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal-one"));
+    assert_overlay_window(&mut fixture, "normal-one", true);
+    act(&mut fixture, Action::ToggleWindowOverlay(true));
+    assert!(!fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal-one"));
+    assert_overlay_window(&mut fixture, "normal-one", false);
+
+    map(&mut fixture, client, "normal-two");
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal-two"));
+    act(&mut fixture, Action::ToggleWindowOverlay(false));
+    assert!(!fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal-one"));
+    assert_overlay_window(&mut fixture, "normal-two", true);
+    act(&mut fixture, Action::OpenOverlay);
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal-two"));
+    act(&mut fixture, Action::ToggleWindowOverlay(false));
+    assert!(fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture), None);
+    assert_overlay_window(&mut fixture, "normal-two", false);
+}
+
+#[test]
+fn move_window_to_overlay_by_id_with_output_and_focus_false_keeps_overlay_closed() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "one");
+    let id = window_id(&mut fixture, "one").get();
+    act(
+        &mut fixture,
+        Action::MoveWindowToOverlayById {
+            window_id: id,
+            output: Some("headless-2".to_owned()),
+            focus: false,
+        },
+    );
+    assert!(!fixture.niri().layout.is_overlay_open());
+    // The only window moved away; focus does not follow it into the overlay.
+    assert_eq!(focused_app(&mut fixture), None);
+    assert_eq!(output_name(&mut fixture, "one"), "headless-2");
+    assert_overlay_window(&mut fixture, "one", true);
+}
+
+#[test]
+fn move_window_to_overlay_focused_focus_true_opens_overlay() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "one");
+    act(&mut fixture, Action::MoveWindowToOverlay(None, true));
+    assert!(fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("one"));
+    assert_overlay_window(&mut fixture, "one", true);
+}
+
+#[test]
+fn move_window_to_workspace_by_id_from_overlay_focus_false_keeps_overlay_state() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "one");
+    map(&mut fixture, client, "two");
+    let id = window_id(&mut fixture, "one").get();
+    // Put "one" in the overlay of headless-1 with focus: false (overlay stays closed).
+    act(
+        &mut fixture,
+        Action::MoveWindowToOverlayById {
+            window_id: id,
+            output: None,
+            focus: false,
+        },
+    );
+    assert!(!fixture.niri().layout.is_overlay_open());
+    assert_overlay_window(&mut fixture, "one", true);
+    // Move it to workspace index 1 on the same monitor.
+    act(
+        &mut fixture,
+        Action::MoveWindowToWorkspaceById {
+            window_id: id,
+            reference: WorkspaceReference::Index(2),
+            focus: false,
+        },
+    );
+    assert!(!fixture.niri().layout.is_overlay_open());
+    assert_eq!(output_name(&mut fixture, "one"), "headless-1");
+    assert_eq!(workspace_index(&mut fixture, "one"), 1);
+    assert_overlay_window(&mut fixture, "one", false);
+    // Put it back in the overlay, open the overlay, then move it to the other monitor.
+    act(
+        &mut fixture,
+        Action::MoveWindowToOverlayById {
+            window_id: id,
+            output: None,
+            focus: false,
+        },
+    );
+    act(&mut fixture, Action::OpenOverlay);
+    assert!(fixture.niri().layout.is_overlay_open());
+    act(
+        &mut fixture,
+        Action::MoveWindowToWorkspaceById {
+            window_id: id,
+            reference: WorkspaceReference::Name("other".to_owned()),
+            focus: false,
+        },
+    );
+    assert!(fixture.niri().layout.is_overlay_open());
+    assert_eq!(output_name(&mut fixture, "one"), "headless-2");
+    assert_eq!(workspace_index(&mut fixture, "one"), 0);
+    assert_overlay_window(&mut fixture, "one", false);
+}
+
+fn workspace_index(fixture: &mut Fixture, app_id: &str) -> usize {
+    let id = window_id(fixture, app_id);
+    let window = fixture.niri().find_window_by_id(id).unwrap();
+    fixture
+        .niri()
+        .layout
+        .workspaces()
+        .find_map(|(_, idx, workspace)| workspace.has_window(&window).then_some(idx))
+        .unwrap()
+}
+
+#[test]
+fn move_window_to_workspace_focused_overlay_window_focus_true_closes_overlay() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "one");
+    act(&mut fixture, Action::ToggleWindowOverlay(true));
+    assert!(fixture.niri().layout.is_overlay_open());
+    act(
+        &mut fixture,
+        Action::MoveWindowToWorkspace(WorkspaceReference::Index(2), true),
+    );
+    assert!(!fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("one"));
+    assert_overlay_window(&mut fixture, "one", false);
 }
 
 fn request_activation(fixture: &mut Fixture, id: ClientId, surface: &wl_surface::WlSurface) {
@@ -790,9 +929,144 @@ fn ipc_window_reports_overlay_output() {
     assert_eq!(hub.overlay_output.as_deref(), Some("headless-1"));
 
     act(&mut fixture, Action::FocusWindow(hub.id));
-    act(&mut fixture, Action::ToggleWindowOverlay);
+    act(&mut fixture, Action::ToggleWindowOverlay(true));
     apply_events(&mut replica, &events);
     let hub = ipc_window(&replica, "overlay-hub");
     assert!(!hub.is_in_overlay);
     assert_eq!(hub.overlay_output, None);
+}
+
+fn output_name(fixture: &mut Fixture, app_id: &str) -> String {
+    let id = window_id(fixture, app_id);
+    let niri = fixture.niri();
+    let window = niri.find_window_by_id(id).unwrap();
+    niri.layout
+        .windows()
+        .find(|(_, mapped)| mapped.window == window)
+        .and_then(|(monitor, _)| monitor.map(|monitor| monitor.output().name()))
+        .unwrap()
+}
+
+#[test]
+fn moving_normal_window_to_monitor_keeps_it_on_a_workspace() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "by-id");
+    map(&mut fixture, client, "focused");
+    let id = window_id(&mut fixture, "by-id").get();
+    let output = String::from("headless-2");
+    act(
+        &mut fixture,
+        Action::MoveWindowToMonitorById {
+            id,
+            output: output.clone(),
+        },
+    );
+    act(&mut fixture, Action::MoveWindowToMonitor(output));
+    for app_id in ["by-id", "focused"] {
+        assert_overlay_window(&mut fixture, app_id, false);
+        assert_eq!(output_name(&mut fixture, app_id), "headless-2");
+    }
+    assert!(!fixture.niri().layout.is_overlay_open());
+}
+
+#[test]
+fn moving_overlay_window_to_monitor_while_closed_keeps_overlay_closed() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "normal");
+    map_overlay(&mut fixture, client, "overlay-local");
+    let id = window_id(&mut fixture, "overlay-local").get();
+    act(
+        &mut fixture,
+        Action::MoveWindowToMonitorById {
+            id,
+            output: String::from("headless-2"),
+        },
+    );
+    assert!(!fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("normal"));
+    assert_overlay_window(&mut fixture, "overlay-local", true);
+    assert_eq!(output_name(&mut fixture, "overlay-local"), "headless-2");
+}
+
+#[test]
+fn move_window_to_workspace_with_empty_overlay_open_moves_nothing() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "normal");
+    act(&mut fixture, Action::OpenOverlay);
+    act(
+        &mut fixture,
+        Action::MoveWindowToWorkspace(WorkspaceReference::Name("other".to_owned()), true),
+    );
+    assert!(fixture.niri().layout.is_overlay_open());
+    assert_eq!(output_name(&mut fixture, "normal"), "headless-1");
+}
+
+#[test]
+fn moving_unfocused_normal_window_under_open_overlay_keeps_focus() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "normal");
+    map_overlay(&mut fixture, client, "overlay-local");
+    act(&mut fixture, Action::OpenOverlay);
+    let id = window_id(&mut fixture, "normal").get();
+    act(
+        &mut fixture,
+        Action::MoveWindowToWorkspaceById {
+            window_id: id,
+            reference: WorkspaceReference::Name("other".to_owned()),
+            focus: true,
+        },
+    );
+    assert_eq!(output_name(&mut fixture, "normal"), "headless-2");
+    assert!(fixture.niri().layout.is_overlay_open());
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("overlay-local"));
+}
+
+#[test]
+fn moving_to_workspace_or_monitor_with_empty_overlay_open_moves_nothing() {
+    for action in [
+        Action::MoveWindowToWorkspace(WorkspaceReference::Index(2), true),
+        Action::MoveWindowToMonitor("headless-2".to_owned()),
+    ] {
+        let (mut fixture, client) = setup();
+        map(&mut fixture, client, "normal");
+        let workspace = workspace_index(&mut fixture, "normal");
+        act(&mut fixture, Action::OpenOverlay);
+        act(&mut fixture, action);
+        assert!(fixture.niri().layout.is_overlay_open());
+        assert_eq!(output_name(&mut fixture, "normal"), "headless-1");
+        assert_eq!(workspace_index(&mut fixture, "normal"), workspace);
+    }
+}
+
+#[test]
+fn move_window_to_overlay_with_unknown_target_moves_nothing() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "one");
+    let id = window_id(&mut fixture, "one").get();
+    for (window_id, output) in [(id, Some("unknown".to_owned())), (u64::MAX, None)] {
+        act(
+            &mut fixture,
+            Action::MoveWindowToOverlayById {
+                window_id,
+                output,
+                focus: true,
+            },
+        );
+        assert!(!fixture.niri().layout.is_overlay_open());
+        assert_overlay_window(&mut fixture, "one", false);
+    }
+}
+
+#[test]
+fn move_focused_window_to_overlay_on_other_output_focuses_that_output() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "one");
+    act(
+        &mut fixture,
+        Action::MoveWindowToOverlay(Some("headless-2".to_owned()), true),
+    );
+    let target = fixture.niri_output(2);
+    assert_eq!(fixture.niri().layout.active_output(), Some(&target));
+    assert_eq!(focused_app(&mut fixture).as_deref(), Some("one"));
+    assert_overlay_window(&mut fixture, "one", true);
 }

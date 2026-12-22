@@ -603,11 +603,17 @@ binds {
 ### Overlay actions
 
 - `toggle-overlay`, `open-overlay`, and `close-overlay` control visibility on all monitors.
-- `toggle-window-overlay` sends the focused window to the overlay or returns it to the active workspace. Returning a window closes the overlay and focuses the window.
+- `toggle-window-overlay` sends the focused window to the overlay, or returns it to the active workspace. By default, the focus follows the window, which opens or closes the overlay. With `focus=false`, the overlay stays as it is and the focus goes to another window in the visible layer.
+- `move-window-to-overlay` moves the focused window to the overlay of its monitor, or to the overlay of the monitor given with `output`. `focus` works as in `toggle-window-overlay`. Over IPC, `--window-id` selects a specific window.
+
+The `move-window-to-workspace` and `move-window-to-monitor` binds also work on overlay windows: the first returns the window to a workspace, and the second moves it to the overlay of another monitor.
 
 ```kdl
 binds {
     Mod+D { toggle-overlay; }
     Mod+Shift+D { toggle-window-overlay; }
+    Mod+Alt+D { toggle-window-overlay focus=false; }
+    Mod+O { move-window-to-overlay; }
+    Mod+Shift+O { move-window-to-overlay output="DP-1" focus=false; }
 }
 ```

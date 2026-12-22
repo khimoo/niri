@@ -1185,7 +1185,39 @@ pub enum Action {
     /// Hide the overlay on every monitor.
     CloseOverlay {},
     /// Move the focused window between the overlay and the active normal workspace.
-    ToggleWindowOverlay {},
+    ToggleWindowOverlay {
+        /// Whether the focus should follow the moved window.
+        ///
+        /// If `true` (the default) and the window to move is focused, the focus will follow
+        /// the window between the overlay and the normal workspace. If `false`, the focus will
+        /// remain on the current layer.
+        #[serde(default = "default_true")]
+        #[cfg_attr(feature = "clap", arg(long, action = clap::ArgAction::Set, default_value_t = true))]
+        focus: bool,
+    },
+    /// Move a window to the overlay.
+    #[cfg_attr(feature = "clap", clap(about = "Move a window to the overlay"))]
+    MoveWindowToOverlay {
+        /// Id of the window to move.
+        ///
+        /// If `None`, uses the focused window.
+        #[cfg_attr(feature = "clap", arg(long))]
+        window_id: Option<u64>,
+
+        /// Name of the output whose overlay to move the window to.
+        ///
+        /// If `None`, uses the output the window is on.
+        #[cfg_attr(feature = "clap", arg(long))]
+        output: Option<String>,
+
+        /// Whether the focus should follow the moved window.
+        ///
+        /// If `true` (the default) and the window to move is focused, the focus will follow
+        /// the window to the overlay. If `false`, the focus will remain on the current layer.
+        #[serde(default = "default_true")]
+        #[cfg_attr(feature = "clap", arg(long, action = clap::ArgAction::Set, default_value_t = true))]
+        focus: bool,
+    },
     /// Toggle urgent status of a window.
     ToggleWindowUrgent {
         /// Id of the window to toggle urgent.

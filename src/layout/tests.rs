@@ -791,7 +791,14 @@ enum Op {
     ToggleOverview,
     ToggleOverlay,
     SetOverlayOpen(bool),
-    ToggleWindowOverlay,
+    ToggleWindowOverlay(bool),
+    MoveWindowToOverlay {
+        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
+        window_id: Option<usize>,
+        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
+        output_id: Option<usize>,
+        focus: bool,
+    },
     AddWindowInOverlay {
         params: TestWindowParams,
     },
@@ -1742,7 +1749,31 @@ impl Op {
             Op::SetOverlayOpen(open) => {
                 layout.set_overlay_open(open);
             }
-            Op::ToggleWindowOverlay => layout.toggle_window_overlay(),
+            Op::ToggleWindowOverlay(focus) => layout.toggle_window_overlay(if focus {
+                ActivateWindow::Smart
+            } else {
+                ActivateWindow::No
+            }),
+            Op::MoveWindowToOverlay {
+                window_id,
+                output_id,
+                focus,
+            } => {
+                let window_id = window_id.filter(|id| layout.has_window(id));
+                let output = output_id.and_then(|id| {
+                    let name = format!("output{id}");
+                    layout.outputs().find(|o| o.name() == name).cloned()
+                });
+                layout.move_window_to_overlay(
+                    window_id.as_ref(),
+                    output.as_ref(),
+                    if focus {
+                        ActivateWindow::Smart
+                    } else {
+                        ActivateWindow::No
+                    },
+                );
+            }
             Op::ToggleOverview => {
                 layout.toggle_overview();
             }

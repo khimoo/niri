@@ -1690,7 +1690,7 @@ impl State {
                 self.niri.queue_redraw_all();
             }
             Action::MoveWindowToWorkspace(reference, focus) => {
-                if self.niri.layout.is_overlay_open() {
+                if self.niri.layout.is_overlay_open() && self.niri.layout.focus().is_none() {
                     return;
                 }
                 let Some((output, index)) = self.niri.resolve_workspace_reference(reference) else {
@@ -1728,14 +1728,8 @@ impl State {
                 reference,
                 focus,
             } => {
-                if self.niri.layout.is_overlay_open() {
-                    return;
-                }
                 let id = MappedId::specific(id);
                 if let Some(window) = self.niri.find_window_by_id(id) {
-                    if self.niri.layout.is_overlay_window(&window) {
-                        return;
-                    }
                     if let Some((output, index)) =
                         self.niri.find_output_and_workspace_index(reference)
                     {
@@ -2654,7 +2648,17 @@ impl State {
             Action::ToggleOverlay => self.set_overlay_visible(!self.niri.layout.is_overlay_open()),
             Action::OpenOverlay => self.set_overlay_visible(true),
             Action::CloseOverlay => self.set_overlay_visible(false),
-            Action::ToggleWindowOverlay => self.toggle_focused_window_overlay(),
+            Action::ToggleWindowOverlay(focus) => self.toggle_focused_window_overlay(focus),
+            Action::MoveWindowToOverlay(output, focus) => {
+                self.move_window_to_overlay(None, output, focus);
+            }
+            Action::MoveWindowToOverlayById {
+                window_id,
+                output,
+                focus,
+            } => {
+                self.move_window_to_overlay(Some(window_id), output, focus);
+            }
             Action::ToggleOverview => {
                 self.niri.layout.toggle_overview();
                 self.niri.queue_redraw_all();

@@ -7,6 +7,7 @@ use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point};
 
+use super::monitor::MonitorAddWindowTarget;
 use super::workspace::{Workspace, WorkspaceAddWindowTarget};
 use super::{
     ActivateWindow, AddWindowTarget, Layout, LayoutElement, Monitor, MonitorSet, RemovedTile,
@@ -249,98 +250,114 @@ impl<W: LayoutElement> Layout<W> {
         true
     }
 
-    pub fn toggle_window_overlay(&mut self) {
-        let Some(id) = self.focus().map(|window| window.id().clone()) else {
-            return;
-        };
+    pub fn toggle_window_overlay(&mut self, activate: ActivateWindow) {
         if self.interactive_move_is_moving() {
             return;
         }
-        let from_overlay = self.overlay_open;
-        let Some(removed) = self.remove_window(&id, Transaction::new()) else {
-            return;
-        };
-        let Some(monitor) = self.active_monitor() else {
-            unreachable!();
-        };
-        if from_overlay {
-            let target = super::MonitorAddWindowTarget::Auto;
-            monitor.add_tile(
-                removed.tile,
-                target,
-                ActivateWindow::Yes,
-                true,
-                removed.width,
-                removed.is_full_width,
-                removed.is_floating,
-                None,
-            );
-            self.set_overlay_open(false);
-        } else {
-            add_moved_tile(&mut monitor.overlay, removed, ActivateWindow::Yes);
+        if !self.overlay_open {
+            self.move_window_to_overlay(None, None, activate);
+        } else if let Some(monitor) = self.active_monitor_ref() {
+            let workspace_idx = monitor.active_workspace_idx();
+            self.move_overlay_window(None, None, Some(workspace_idx), activate);
         }
     }
 
-    pub(super) fn move_overlay_window_to_output(
+    /// Moves a window, by default the focused one, to the overlay of `output`, by default the
+    /// monitor it is on.
+    pub fn move_window_to_overlay(
         &mut self,
         window: Option<&W::Id>,
-        output: &Output,
+        output: Option<&Output>,
+        activate: ActivateWindow,
+    ) {
+        let Some((id, output, follow)) = self.resolve_layer_move(window, output, activate) else {
+            return;
+        };
+        let is_already_there = |monitor: &Monitor<W>| monitor.overlay.has_window(&id);
+        if self
+            .monitor_for_output(&output)
+            .is_none_or(is_already_there)
+        {
+            return;
+        }
+
+        let Some(removed) = self.remove_window(&id, Transaction::new()) else {
+            return;
+        };
+        let monitor = self.monitor_for_output_mut(&output).unwrap();
+        add_moved_tile(&mut monitor.overlay, removed, activate_if(follow));
+        if follow {
+            self.set_overlay_open(true);
+            self.focus_output(&output);
+        }
+    }
+
+    /// Moves an overlay window, by default the focused one, to a workspace of `output`, or to its
+    /// overlay when `workspace_idx` is `None`.
+    ///
+    /// Returns `false` if the move is not about the overlay. An open overlay without windows still
+    /// counts, so that nothing hidden behind it moves.
+    pub(super) fn move_overlay_window(
+        &mut self,
+        window: Option<&W::Id>,
+        output: Option<&Output>,
+        workspace_idx: Option<usize>,
         activate: ActivateWindow,
     ) -> bool {
-        let MonitorSet::Normal {
-            monitors,
-            active_monitor_idx,
-            ..
-        } = &mut self.monitor_set
-        else {
+        if !window.map_or(self.overlay_open, |id| self.is_overlay_window(id)) {
             return false;
-        };
-        let source = if let Some(id) = window {
-            let Some(idx) = monitors
-                .iter()
-                .position(|monitor| monitor.overlay.has_window(id))
-            else {
-                return false;
-            };
-            idx
-        } else if self.overlay_open {
-            *active_monitor_idx
-        } else {
-            return false;
-        };
-        let target = monitors
-            .iter()
-            .position(|monitor| &monitor.output == output)
-            .unwrap();
-        if source == target {
-            return true;
         }
-        let overlay = &mut monitors[source].overlay;
-        if let Some(id) = window
-            .cloned()
-            .or_else(|| overlay.active_window().map(|window| window.id().clone()))
-        {
-            let activate = activate.map_smart(|| {
-                source == *active_monitor_idx
-                    && overlay
-                        .active_window()
-                        .is_some_and(|window| window.id() == &id)
-            });
-            let removed = overlay.remove_tile(&id, Transaction::new());
-            add_moved_tile(
-                &mut monitors[target].overlay,
-                removed,
-                if activate {
-                    ActivateWindow::Yes
-                } else {
-                    ActivateWindow::No
-                },
-            );
-            if activate && self.overlay_open {
-                *active_monitor_idx = target;
-            }
+        let Some(workspace_idx) = workspace_idx else {
+            self.move_window_to_overlay(window, output, activate);
+            return true;
+        };
+        let Some((id, output, follow)) = self.resolve_layer_move(window, output, activate) else {
+            return true;
+        };
+        let Some(monitor) = self.monitor_for_output(&output) else {
+            return true;
+        };
+        let workspace_idx = workspace_idx.min(monitor.workspaces.len() - 1);
+        let target = MonitorAddWindowTarget::Workspace {
+            id: monitor.workspaces[workspace_idx].id(),
+            column_idx: None,
+        };
+
+        let Some(mut removed) = self.remove_window(&id, Transaction::new()) else {
+            return true;
+        };
+        removed.tile.stop_move_animations();
+        self.monitor_for_output_mut(&output).unwrap().add_tile(
+            removed.tile,
+            target,
+            activate_if(follow),
+            true,
+            removed.width,
+            removed.is_full_width,
+            removed.is_floating,
+            None,
+        );
+        if follow {
+            self.set_overlay_open(false);
+            self.focus_output(&output);
         }
         true
+    }
+
+    /// Resolves the window to move, the target output, and whether the focus follows the window.
+    fn resolve_layer_move(
+        &self,
+        window: Option<&W::Id>,
+        output: Option<&Output>,
+        activate: ActivateWindow,
+    ) -> Option<(W::Id, Output, bool)> {
+        let focused = self.focus().map(|window| window.id());
+        let id = window.or(focused)?;
+        // A window being dragged is on no monitor and must stay with the pointer.
+        let source = self.monitors().find(|monitor| monitor.has_window(id))?;
+        let output = output.unwrap_or(&source.output);
+        let follow = activate.map_smart(|| focused == Some(id));
+        Some((id.clone(), output.clone(), follow))
     }
 
     pub(super) fn move_overlay_column_to_output(
@@ -358,15 +375,7 @@ impl<W: LayoutElement> Layout<W> {
             return true;
         }
         if source.overlay.floating_is_active() {
-            self.move_overlay_window_to_output(
-                None,
-                output,
-                if activate {
-                    ActivateWindow::Yes
-                } else {
-                    ActivateWindow::No
-                },
-            );
+            self.move_window_to_overlay(None, Some(output), activate_if(activate));
         } else if let Some(column) = source.overlay.remove_active_column() {
             self.monitor_for_output_mut(output)
                 .unwrap()
@@ -468,6 +477,14 @@ impl<W: LayoutElement> Monitor<W> {
             };
             add_moved_tile(&mut self.overlay, removed, activate);
         }
+    }
+}
+
+fn activate_if(activate: bool) -> ActivateWindow {
+    if activate {
+        ActivateWindow::Yes
+    } else {
+        ActivateWindow::No
     }
 }
 

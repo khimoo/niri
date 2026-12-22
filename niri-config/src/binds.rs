@@ -544,7 +544,17 @@ pub enum Action {
     ToggleOverlay,
     OpenOverlay,
     CloseOverlay,
-    ToggleWindowOverlay,
+    ToggleWindowOverlay(#[knuffel(property(name = "focus"), default = true)] bool),
+    MoveWindowToOverlay(
+        #[knuffel(property(name = "output"))] Option<String>,
+        #[knuffel(property(name = "focus"), default = true)] bool,
+    ),
+    #[knuffel(skip)]
+    MoveWindowToOverlayById {
+        window_id: u64,
+        output: Option<String>,
+        focus: bool,
+    },
     #[knuffel(skip)]
     ToggleWindowUrgent(u64),
     #[knuffel(skip)]
@@ -947,7 +957,21 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::ToggleOverlay {} => Self::ToggleOverlay,
             niri_ipc::Action::OpenOverlay {} => Self::OpenOverlay,
             niri_ipc::Action::CloseOverlay {} => Self::CloseOverlay,
-            niri_ipc::Action::ToggleWindowOverlay {} => Self::ToggleWindowOverlay,
+            niri_ipc::Action::ToggleWindowOverlay { focus } => Self::ToggleWindowOverlay(focus),
+            niri_ipc::Action::MoveWindowToOverlay {
+                window_id: None,
+                output,
+                focus,
+            } => Self::MoveWindowToOverlay(output, focus),
+            niri_ipc::Action::MoveWindowToOverlay {
+                window_id: Some(window_id),
+                output,
+                focus,
+            } => Self::MoveWindowToOverlayById {
+                window_id,
+                output,
+                focus,
+            },
             niri_ipc::Action::ToggleWindowUrgent { id } => Self::ToggleWindowUrgent(id),
             niri_ipc::Action::SetWindowUrgent { id } => Self::SetWindowUrgent(id),
             niri_ipc::Action::UnsetWindowUrgent { id } => Self::UnsetWindowUrgent(id),
