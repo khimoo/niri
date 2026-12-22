@@ -1175,15 +1175,16 @@ impl State {
         let is_full_width = rules.open_maximized.unwrap_or(false);
         let is_floating = rules.compute_open_floating(toplevel);
 
+        let has_explicit_workspace = rules
+            .open_on_workspace
+            .as_deref()
+            .is_some_and(|name| self.niri.layout.find_workspace_by_name(name).is_some());
+
         // Tell the surface the preferred size and bounds for its likely output.
         let ws = self
             .niri
             .layout
-            .overlay_for_initial_configure(
-                mon,
-                toplevel.parent().as_ref(),
-                rules.open_in_overlay == Some(true),
-            )
+            .overlay_for_initial_configure(mon, toplevel.parent().as_ref(), has_explicit_workspace)
             .or_else(|| {
                 rules
                     .open_on_workspace

@@ -3,7 +3,6 @@ use smithay::utils::{Logical, Point};
 
 use crate::input::POINTER_DRAG_THRESHOLD_SQUARED;
 use crate::niri::{Niri, State};
-use crate::utils::with_toplevel_role;
 
 pub(crate) struct BackdropPress {
     start: Point<f64, Logical>,
@@ -17,16 +16,6 @@ impl State {
         }
         if open {
             self.niri.layer_shell_on_demand_focus = None;
-            if let Some(window) = self.niri.default_overlay_focus() {
-                let old_output = self.niri.layout.active_output().cloned();
-                self.niri.layout.activate_window(&window);
-                let output = self.niri.layout.active_output().cloned();
-                if let Some(output) = output.filter(|output| Some(output) != old_output.as_ref()) {
-                    if !self.maybe_warp_cursor_to_focus_centered() {
-                        self.move_cursor_to_output(&output);
-                    }
-                }
-            }
         }
         self.niri.queue_redraw_all();
     }
@@ -74,18 +63,6 @@ impl State {
 }
 
 impl Niri {
-    fn default_overlay_focus(&self) -> Option<smithay::desktop::Window> {
-        let config = self.config.borrow();
-        let app_id = config.overlay.default_focus_app_id.as_deref()?;
-        self.layout.windows().find_map(|(_, mapped)| {
-            let matches = with_toplevel_role(mapped.toplevel(), |role| {
-                role.app_id.as_deref() == Some(app_id)
-            });
-            (matches && self.layout.is_overlay_window(&mapped.window))
-                .then(|| mapped.window.clone())
-        })
-    }
-
     pub(crate) fn update_backdrop_press(&mut self, location: Point<f64, Logical>) {
         if let Some(press) = &mut self.overlay_backdrop_press {
             let delta = location - press.start;

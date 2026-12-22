@@ -1006,7 +1006,7 @@ impl<W: LayoutElement> Layout<W> {
         is_floating: bool,
         activate: ActivateWindow,
     ) -> Option<&Output> {
-        if let Some(placement) = self.overlay_target(&window, &target) {
+        if let Some(placement) = self.overlay_target(&target) {
             return self.add_overlay_window(
                 window,
                 target,

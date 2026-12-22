@@ -72,7 +72,6 @@ pub struct ResolvedWindowRules {
 
     /// Whether the window should open focused.
     pub open_focused: Option<bool>,
-    pub open_in_overlay: Option<bool>,
 
     /// What to do on xdg-activation requests.
     pub on_xdg_activate: Option<OnXdgActivate>,
@@ -268,9 +267,6 @@ impl ResolvedWindowRules {
 
                 if let Some(x) = rule.open_focused {
                     resolved.open_focused = Some(x);
-                }
-                if let Some(x) = rule.open_in_overlay {
-                    resolved.open_in_overlay = Some(x);
                 }
 
                 if let Some(x) = rule.on_xdg_activate {

@@ -960,11 +960,8 @@ impl Op {
                     ws_name.map(|ws_name| WorkspaceReference::Name(format!("ws{ws_name}")));
                 layout.unset_workspace_name(ws_ref);
             }
-            Op::AddWindowInOverlay { mut params } => {
-                params
-                    .rules
-                    .get_or_insert_with(Default::default)
-                    .open_in_overlay = Some(true);
+            Op::AddWindowInOverlay { params } => {
+                layout.set_overlay_open(true);
                 Op::AddWindow { params }.apply(layout);
             }
             Op::AddWindow { mut params } => {
@@ -4960,4 +4957,80 @@ proptest! {
 
         check_ops_with_options(options, ops);
     }
+}
+
+#[test]
+fn parentless_window_opens_in_current_layer() {
+    let layout = check_ops([
+        Op::AddOutput(1),
+        Op::SetOverlayOpen(true),
+        Op::AddWindow {
+            params: TestWindowParams::new(0),
+        },
+    ]);
+    assert!(layout.is_overlay_open());
+    assert!(layout.is_overlay_window(&0));
+
+    let layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(0),
+        },
+    ]);
+    assert!(!layout.is_overlay_open());
+    assert!(!layout.is_overlay_window(&0));
+}
+
+#[test]
+fn child_of_overlay_window_opens_in_overlay_even_when_closed() {
+    let layout = check_ops([
+        Op::AddOutput(1),
+        Op::SetOverlayOpen(true),
+        Op::AddWindow {
+            params: TestWindowParams::new(0),
+        },
+        Op::SetOverlayOpen(false),
+        Op::AddWindowNextTo {
+            params: TestWindowParams::new(1),
+            next_to_id: 0,
+        },
+    ]);
+    assert!(!layout.is_overlay_open());
+    assert!(layout.is_overlay_window(&1));
+}
+
+#[test]
+fn child_of_normal_window_closes_overlay() {
+    let layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(0),
+        },
+        Op::SetOverlayOpen(true),
+        Op::AddWindowNextTo {
+            params: TestWindowParams::new(1),
+            next_to_id: 0,
+        },
+    ]);
+    assert!(!layout.is_overlay_open());
+    assert!(!layout.is_overlay_window(&1));
+}
+
+#[test]
+fn explicit_workspace_window_closes_overlay() {
+    let layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddNamedWorkspace {
+            ws_name: 1,
+            output_names: vec![1],
+            layout_config: None,
+        },
+        Op::SetOverlayOpen(true),
+        Op::AddWindowToNamedWorkspace {
+            params: TestWindowParams::new(0),
+            ws_name: 1,
+        },
+    ]);
+    assert!(!layout.is_overlay_open());
+    assert!(!layout.is_overlay_window(&0));
 }

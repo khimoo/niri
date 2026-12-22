@@ -642,14 +642,7 @@ mod tests {
             r##"
             overlay {
                 backdrop-color "#11223380"
-                default-focus-app-id "org.quickshell"
                 close-on-backdrop-click false
-            }
-            window-rule {
-                open-in-overlay true
-            }
-            window-rule {
-                open-in-overlay false
             }
             "##,
         );
@@ -657,12 +650,9 @@ mod tests {
             config.overlay,
             Overlay {
                 backdrop_color: Color::from_rgba8_unpremul(17, 34, 51, 128),
-                default_focus_app_id: Some("org.quickshell".into()),
                 close_on_backdrop_click: false,
             }
         );
-        assert_eq!(config.window_rules[0].open_in_overlay, Some(true));
-        assert_eq!(config.window_rules[1].open_in_overlay, Some(false));
     }
 
     #[test]
@@ -2299,7 +2289,6 @@ mod tests {
                     b: 0.07058824,
                     a: 0.55,
                 },
-                default_focus_app_id: None,
                 close_on_backdrop_click: true,
             },
             environment: Environment(
@@ -2402,7 +2391,6 @@ mod tests {
                     open_focused: Some(
                         true,
                     ),
-                    open_in_overlay: None,
                     on_xdg_activate: Some(
                         Ignore,
                     ),

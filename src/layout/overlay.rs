@@ -117,19 +117,23 @@ impl<W: LayoutElement> Layout<W> {
         &'a self,
         monitor: Option<&'a Monitor<W>>,
         parent: Option<&WlSurface>,
-        open_in_overlay: bool,
+        has_explicit_workspace: bool,
     ) -> Option<&'a Workspace<W>> {
-        let is_target = |workspace: &Workspace<W>| {
-            open_in_overlay
-                || parent.is_some_and(|parent| workspace.find_wl_surface(parent).is_some())
-        };
-        match &self.monitor_set {
-            MonitorSet::NoOutputs { overlay, .. } => is_target(overlay).then_some(overlay.as_ref()),
+        let (workspaces, overlay) = match &self.monitor_set {
             MonitorSet::Normal { .. } => {
                 let monitor = monitor?;
-                is_target(&monitor.overlay).then_some(&monitor.overlay)
+                (&monitor.workspaces, &monitor.overlay)
             }
-        }
+            MonitorSet::NoOutputs {
+                workspaces,
+                overlay,
+            } => (workspaces, overlay.as_ref()),
+        };
+        let has_parent = |workspace: &Workspace<W>| {
+            parent.is_some_and(|parent| workspace.find_wl_surface(parent).is_some())
+        };
+        let opens_in_visible_layer = !has_explicit_workspace && !workspaces.iter().any(has_parent);
+        (has_parent(overlay) || (self.overlay_open && opens_in_visible_layer)).then_some(overlay)
     }
 
     pub(super) fn take_monitor_set(&mut self) -> MonitorSet<W> {
@@ -143,48 +147,32 @@ impl<W: LayoutElement> Layout<W> {
         )
     }
 
-    pub(super) fn overlay_target(
-        &self,
-        window: &W,
-        target: &AddWindowTarget<W>,
-    ) -> Option<(usize, bool)> {
-        let opens_in_overlay = window.rules().open_in_overlay == Some(true);
+    pub(super) fn overlay_target(&self, target: &AddWindowTarget<W>) -> Option<(usize, bool)> {
         match &self.monitor_set {
             MonitorSet::Normal {
                 monitors,
                 active_monitor_idx,
                 ..
-            } => {
-                if let AddWindowTarget::NextTo(parent) = target {
-                    if let Some(idx) = monitors
+            } => match target {
+                AddWindowTarget::NextTo(parent) => monitors
+                    .iter()
+                    .position(|monitor| monitor.overlay.has_window(parent))
+                    .map(|idx| (idx, true)),
+                AddWindowTarget::Workspace(_) => None,
+                AddWindowTarget::Output(output) => self.overlay_open.then(|| {
+                    let idx = monitors
                         .iter()
-                        .position(|monitor| monitor.overlay.has_window(parent))
-                    {
-                        return Some((idx, true));
-                    }
-                }
-                opens_in_overlay.then(|| {
-                    let idx = match target {
-                        AddWindowTarget::Output(output) => monitors
-                            .iter()
-                            .position(|monitor| &monitor.output == *output),
-                        AddWindowTarget::Workspace(id) => {
-                            monitors.iter().position(|monitor| monitor.has_ws(*id))
-                        }
-                        AddWindowTarget::NextTo(parent) => monitors
-                            .iter()
-                            .position(|monitor| monitor.has_window(parent)),
-                        AddWindowTarget::Auto => None,
-                    }
-                    .unwrap_or(*active_monitor_idx);
+                        .position(|monitor| &monitor.output == *output)
+                        .unwrap_or(*active_monitor_idx);
                     (idx, false)
-                })
-            }
-            MonitorSet::NoOutputs { overlay, .. } => {
-                let next_to =
-                    matches!(target, AddWindowTarget::NextTo(parent) if overlay.has_window(parent));
-                (next_to || opens_in_overlay).then_some((0, next_to))
-            }
+                }),
+                AddWindowTarget::Auto => self.overlay_open.then_some((*active_monitor_idx, false)),
+            },
+            MonitorSet::NoOutputs { overlay, .. } => match target {
+                AddWindowTarget::NextTo(parent) if overlay.has_window(parent) => Some((0, true)),
+                AddWindowTarget::NextTo(_) | AddWindowTarget::Workspace(_) => None,
+                _ => self.overlay_open.then_some((0, false)),
+            },
         }
     }
 
