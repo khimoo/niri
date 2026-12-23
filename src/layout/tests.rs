@@ -5065,3 +5065,28 @@ fn explicit_workspace_window_closes_overlay() {
     assert!(!layout.is_overlay_open());
     assert!(!layout.is_overlay_window(&0));
 }
+
+#[test]
+fn naming_workspace_with_overlay_open_changes_nothing() {
+    let layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(0),
+        },
+        Op::SetWorkspaceName {
+            new_ws_name: 1,
+            ws_name: None,
+        },
+        Op::SetOverlayOpen(true),
+        Op::SetWorkspaceName {
+            new_ws_name: 2,
+            ws_name: None,
+        },
+        Op::UnsetWorkspaceName { ws_name: None },
+    ]);
+    let names: Vec<_> = layout
+        .all_workspaces()
+        .filter_map(|(_, is_overlay, ws)| ws.name().map(|name| (is_overlay, name.as_str())))
+        .collect();
+    assert_eq!(names, [(false, "ws1")]);
+}

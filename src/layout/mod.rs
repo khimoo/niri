@@ -4837,6 +4837,8 @@ impl<W: LayoutElement> Layout<W> {
 
         let ws = if let Some(reference) = reference {
             self.find_workspace_by_ref(reference)
+        } else if self.overlay_open {
+            return;
         } else {
             self.active_workspace_mut()
         };
@@ -4882,6 +4884,8 @@ impl<W: LayoutElement> Layout<W> {
     pub fn unset_workspace_name(&mut self, reference: Option<WorkspaceReference>) {
         let ws = if let Some(reference) = reference {
             self.find_workspace_by_ref(reference)
+        } else if self.overlay_open {
+            return;
         } else {
             self.active_workspace_mut()
         };
