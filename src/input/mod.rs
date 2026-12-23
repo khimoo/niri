@@ -1835,10 +1835,24 @@ impl State {
                 self.niri.queue_redraw_all();
             }
             Action::MoveColumnToIndex(idx, focus) => {
-                self.niri.layout.move_column_to_index(idx, focus);
+                self.niri.layout.move_column_to_index(None, idx, focus);
                 self.maybe_warp_cursor_to_focus();
                 // FIXME: granular
                 self.niri.queue_redraw_all();
+            }
+            Action::MoveColumnToIndexById {
+                window_id,
+                index,
+                focus,
+            } => {
+                let id = MappedId::specific(window_id);
+                if let Some(window) = self.niri.find_window_by_id(id) {
+                    self.niri
+                        .layout
+                        .move_column_to_index(Some(&window), index, focus);
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
+                }
             }
             Action::FocusWorkspaceDown => {
                 self.niri.layout.switch_workspace_down();
@@ -1980,10 +1994,18 @@ impl State {
                 self.niri.queue_redraw_all();
             }
             Action::SetColumnDisplay(display) => {
-                self.niri.layout.set_column_display(display);
+                self.niri.layout.set_column_display(None, display);
                 self.maybe_warp_cursor_to_focus();
                 // FIXME: granular
                 self.niri.queue_redraw_all();
+            }
+            Action::SetColumnDisplayById { window_id, display } => {
+                let id = MappedId::specific(window_id);
+                if let Some(window) = self.niri.find_window_by_id(id) {
+                    self.niri.layout.set_column_display(Some(&window), display);
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
+                }
             }
             Action::SwitchPresetColumnWidth => {
                 self.niri.layout.toggle_width(true);

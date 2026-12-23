@@ -355,6 +355,12 @@ pub enum Action {
         #[knuffel(argument)] usize,
         #[knuffel(property(name = "focus"), default = true)] bool,
     ),
+    #[knuffel(skip)]
+    MoveColumnToIndexById {
+        window_id: u64,
+        index: usize,
+        focus: bool,
+    },
     MoveWindowDown(#[knuffel(property(name = "focus"), default = true)] bool),
     MoveWindowUp(#[knuffel(property(name = "focus"), default = true)] bool),
     MoveWindowDownOrToWorkspaceDown,
@@ -371,6 +377,11 @@ pub enum Action {
     SwapWindowRight(#[knuffel(property(name = "focus"), default = true)] bool),
     ToggleColumnTabbedDisplay,
     SetColumnDisplay(#[knuffel(argument, str)] ColumnDisplay),
+    #[knuffel(skip)]
+    SetColumnDisplayById {
+        window_id: u64,
+        display: ColumnDisplay,
+    },
     CenterColumn,
     CenterWindow,
     #[knuffel(skip)]
@@ -711,9 +722,20 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::MoveColumnRight { focus } => Self::MoveColumnRight(focus),
             niri_ipc::Action::MoveColumnToFirst { focus } => Self::MoveColumnToFirst(focus),
             niri_ipc::Action::MoveColumnToLast { focus } => Self::MoveColumnToLast(focus),
-            niri_ipc::Action::MoveColumnToIndex { index, focus } => {
-                Self::MoveColumnToIndex(index, focus)
-            }
+            niri_ipc::Action::MoveColumnToIndex {
+                window_id: None,
+                index,
+                focus,
+            } => Self::MoveColumnToIndex(index, focus),
+            niri_ipc::Action::MoveColumnToIndex {
+                window_id: Some(window_id),
+                index,
+                focus,
+            } => Self::MoveColumnToIndexById {
+                window_id,
+                index,
+                focus,
+            },
             niri_ipc::Action::MoveColumnLeftOrToMonitorLeft {} => {
                 Self::MoveColumnLeftOrToMonitorLeft
             }
@@ -743,7 +765,14 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::SwapWindowRight { focus } => Self::SwapWindowRight(focus),
             niri_ipc::Action::SwapWindowLeft { focus } => Self::SwapWindowLeft(focus),
             niri_ipc::Action::ToggleColumnTabbedDisplay {} => Self::ToggleColumnTabbedDisplay,
-            niri_ipc::Action::SetColumnDisplay { display } => Self::SetColumnDisplay(display),
+            niri_ipc::Action::SetColumnDisplay {
+                window_id: None,
+                display,
+            } => Self::SetColumnDisplay(display),
+            niri_ipc::Action::SetColumnDisplay {
+                window_id: Some(window_id),
+                display,
+            } => Self::SetColumnDisplayById { window_id, display },
             niri_ipc::Action::CenterColumn {} => Self::CenterColumn,
             niri_ipc::Action::CenterWindow { id: None } => Self::CenterWindow,
             niri_ipc::Action::CenterWindow { id: Some(id) } => Self::CenterWindowById(id),

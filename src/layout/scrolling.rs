@@ -1699,12 +1699,74 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         self.columns[self.active_column_idx].focus_bottom()
     }
 
-    pub fn move_column_to_index(&mut self, index: usize, focus: bool) {
+    /// Index of the column with the window, or of the active column.
+    fn column_idx_or_active(&self, window: Option<&W::Id>) -> usize {
+        window.map_or(self.active_column_idx, |window| {
+            self.columns
+                .iter()
+                .position(|col| col.contains(window))
+                .unwrap()
+        })
+    }
+
+    pub fn move_column_to_index(&mut self, window: Option<&W::Id>, index: usize, focus: bool) {
         if self.columns.is_empty() {
             return;
         }
 
-        self.move_column_to(index.saturating_sub(1).min(self.columns.len() - 1), focus);
+        let idx = self.column_idx_or_active(window);
+        let new_idx = index.saturating_sub(1).min(self.columns.len() - 1);
+        if idx == self.active_column_idx {
+            self.move_column_to(new_idx, focus);
+        } else {
+            self.move_inactive_column(idx, new_idx);
+        }
+    }
+
+    /// Moves a column around the active one, which stays active and in place on the screen.
+    fn move_inactive_column(&mut self, idx: usize, new_idx: usize) {
+        if idx == new_idx {
+            return;
+        }
+
+        let xs_from_active = |space: &Self| -> Vec<f64> {
+            let active_x = space.column_x(space.active_column_idx);
+            space
+                .column_xs(space.data.iter().copied())
+                .take(space.columns.len())
+                .map(|x| x - active_x)
+                .collect()
+        };
+
+        let mut old_xs = xs_from_active(self);
+        let old_x = old_xs.remove(idx);
+        old_xs.insert(new_idx, old_x);
+
+        let was_next_to_active = idx + 1 == self.active_column_idx;
+
+        let mut column = self.columns.remove(idx);
+        let data = self.data.remove(idx);
+        cancel_resize_for_column(&mut self.interactive_resize, &mut column);
+        self.columns.insert(new_idx, column);
+        self.data.insert(new_idx, data);
+
+        if idx < self.active_column_idx && self.active_column_idx <= new_idx {
+            self.active_column_idx -= 1;
+        } else if new_idx <= self.active_column_idx && self.active_column_idx < idx {
+            self.active_column_idx += 1;
+        }
+
+        // The column to activate on removal is no longer the previous one.
+        if was_next_to_active || new_idx + 1 == self.active_column_idx {
+            self.activate_prev_column_on_removal = None;
+        }
+
+        let new_xs = xs_from_active(self);
+        for (col, (old_x, new_x)) in zip(&mut self.columns, zip(old_xs, new_xs)) {
+            if old_x != new_x {
+                col.animate_move_x_from(old_x - new_x);
+            }
+        }
     }
 
     fn move_column_to(&mut self, new_idx: usize, focus: bool) {
@@ -2216,15 +2278,16 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             ColumnDisplay::Tabbed => ColumnDisplay::Normal,
         };
 
-        self.set_column_display(display);
+        self.set_column_display(None, display);
     }
 
-    pub fn set_column_display(&mut self, display: ColumnDisplay) {
+    pub fn set_column_display(&mut self, window: Option<&W::Id>, display: ColumnDisplay) {
         if self.columns.is_empty() {
             return;
         }
 
-        let col = &mut self.columns[self.active_column_idx];
+        let col_idx = self.column_idx_or_active(window);
+        let col = &mut self.columns[col_idx];
         if col.display_mode == display {
             return;
         }
@@ -2233,7 +2296,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         col.set_column_display(display);
 
         // With place_within_column, the tab indicator changes the column size immediately.
-        self.data[self.active_column_idx].update(col);
+        self.data[col_idx].update(col);
         col.update_tile_sizes(true);
 
         // Disable fullscreen if needed.

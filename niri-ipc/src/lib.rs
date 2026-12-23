@@ -533,8 +533,18 @@ pub enum Action {
     MoveColumnLeftOrToMonitorLeft {},
     /// Move the focused column to the right or to the monitor to the right.
     MoveColumnRightOrToMonitorRight {},
-    /// Move the focused column to a specific index on its workspace.
+    /// Move a column to a specific index on its workspace.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Move the focused column to a specific index on its workspace")
+    )]
     MoveColumnToIndex {
+        /// Id of a window in the column to move.
+        ///
+        /// If `None`, uses the focused column.
+        #[cfg_attr(feature = "clap", arg(long))]
+        window_id: Option<u64>,
+
         /// New index for the column.
         ///
         /// The index starts from 1 for the first column.
@@ -544,6 +554,8 @@ pub enum Action {
         ///
         /// If `true` (the default), the focus will follow the column to its new index.
         /// If `false`, the focus will remain on the original column index.
+        ///
+        /// Moving a column that is not active on its workspace never changes the focus.
         #[serde(default = "default_true")]
         #[cfg_attr(feature = "clap", arg(long, action = clap::ArgAction::Set, default_value_t = true))]
         focus: bool,
@@ -622,8 +634,18 @@ pub enum Action {
     },
     /// Toggle the focused column between normal and tabbed display.
     ToggleColumnTabbedDisplay {},
-    /// Set the display mode of the focused column.
+    /// Set the display mode of a column.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Set the display mode of the focused column")
+    )]
     SetColumnDisplay {
+        /// Id of a window in the column to change.
+        ///
+        /// If `None`, uses the focused column.
+        #[cfg_attr(feature = "clap", arg(long))]
+        window_id: Option<u64>,
+
         /// Display mode to set.
         #[cfg_attr(feature = "clap", arg())]
         display: ColumnDisplay,

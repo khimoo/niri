@@ -1121,11 +1121,13 @@ impl<W: LayoutElement> Workspace<W> {
         self.scrolling.move_column_to_last(focus);
     }
 
-    pub fn move_column_to_index(&mut self, index: usize, focus: bool) {
-        if self.floating_is_active.get() {
+    pub fn move_column_to_index(&mut self, window: Option<&W::Id>, index: usize, focus: bool) {
+        if window.map_or(self.floating_is_active.get(), |id| {
+            self.floating.has_window(id)
+        }) {
             return;
         }
-        self.scrolling.move_column_to_index(index, focus);
+        self.scrolling.move_column_to_index(window, index, focus);
     }
 
     pub fn move_down(&mut self, focus: bool) -> bool {
@@ -1192,11 +1194,13 @@ impl<W: LayoutElement> Workspace<W> {
         self.scrolling.toggle_column_tabbed_display();
     }
 
-    pub fn set_column_display(&mut self, display: ColumnDisplay) {
-        if self.floating_is_active.get() {
+    pub fn set_column_display(&mut self, window: Option<&W::Id>, display: ColumnDisplay) {
+        if window.map_or(self.floating_is_active.get(), |id| {
+            self.floating.has_window(id)
+        }) {
             return;
         }
-        self.scrolling.set_column_display(display);
+        self.scrolling.set_column_display(window, display);
     }
 
     pub fn center_column(&mut self) {

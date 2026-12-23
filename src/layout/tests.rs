@@ -514,6 +514,13 @@ enum Op {
         index: usize,
         focus: bool,
     },
+    MoveColumnToIndexById {
+        #[proptest(strategy = "1..=5usize")]
+        id: usize,
+        #[proptest(strategy = "1..=5usize")]
+        index: usize,
+        focus: bool,
+    },
     MoveWindowDown(bool),
     MoveWindowUp(bool),
     MoveWindowDownOrToWorkspaceDown,
@@ -535,6 +542,12 @@ enum Op {
     },
     ToggleColumnTabbedDisplay,
     SetColumnDisplay(#[proptest(strategy = "arbitrary_column_display()")] ColumnDisplay),
+    SetColumnDisplayById {
+        #[proptest(strategy = "1..=5usize")]
+        id: usize,
+        #[proptest(strategy = "arbitrary_column_display()")]
+        display: ColumnDisplay,
+    },
     CenterColumn,
     CenterWindow {
         #[proptest(strategy = "proptest::option::of(1..=5usize)")]
@@ -1254,7 +1267,12 @@ impl Op {
 
                 layout.move_column_right_or_to_output(&output);
             }
-            Op::MoveColumnToIndex { index, focus } => layout.move_column_to_index(index, focus),
+            Op::MoveColumnToIndex { index, focus } => {
+                layout.move_column_to_index(None, index, focus)
+            }
+            Op::MoveColumnToIndexById { id, index, focus } => {
+                layout.move_column_to_index(Some(&id), index, focus)
+            }
             Op::MoveWindowDown(focus) => layout.move_down(focus),
             Op::MoveWindowUp(focus) => layout.move_up(focus),
             Op::MoveWindowDownOrToWorkspaceDown => layout.move_down_or_to_workspace_down(),
@@ -1273,7 +1291,10 @@ impl Op {
                 layout.swap_window_in_direction(direction, focus)
             }
             Op::ToggleColumnTabbedDisplay => layout.toggle_column_tabbed_display(),
-            Op::SetColumnDisplay(display) => layout.set_column_display(display),
+            Op::SetColumnDisplay(display) => layout.set_column_display(None, display),
+            Op::SetColumnDisplayById { id, display } => {
+                layout.set_column_display(Some(&id), display)
+            }
             Op::CenterColumn => layout.center_column(),
             Op::CenterWindow { id } => {
                 let id = id.filter(|id| layout.has_window(id));
@@ -5089,4 +5110,94 @@ fn naming_workspace_with_overlay_open_changes_nothing() {
         .filter_map(|(_, is_overlay, ws)| ws.name().map(|name| (is_overlay, name.as_str())))
         .collect();
     assert_eq!(names, [(false, "ws1")]);
+}
+
+fn add_windows(ids: impl IntoIterator<Item = usize>) -> impl Iterator<Item = Op> {
+    ids.into_iter().map(|id| Op::AddWindow {
+        params: TestWindowParams::new(id),
+    })
+}
+
+fn column_order(ws: &Workspace<TestWindow>) -> Vec<Vec<usize>> {
+    ws.scrolling()
+        .columns()
+        .map(|col| col.tiles().map(|(tile, _)| *tile.window().id()).collect())
+        .collect()
+}
+
+#[test]
+fn move_column_by_window_keeps_active_column_in_place() {
+    let base = || {
+        [Op::AddOutput(1)]
+            .into_iter()
+            .chain(add_windows(0..5))
+            .chain([Op::FocusWindow(2), Op::CompleteAnimations])
+    };
+    let active_x = |layout: &Layout<TestWindow>| {
+        let ws = layout.active_workspace().unwrap();
+        let (_, pos, _) = ws
+            .tiles_with_render_positions()
+            .find(|(tile, _, _)| *tile.window().id() == 2)
+            .unwrap();
+        pos.x
+    };
+    let before = active_x(&check_ops(base()));
+
+    for (id, index, expected) in [
+        (0, 5, [1, 2, 3, 4, 0]),
+        (0, 2, [1, 0, 2, 3, 4]),
+        (4, 1, [4, 0, 1, 2, 3]),
+        (4, 3, [0, 1, 4, 2, 3]),
+        (3, 9, [0, 1, 2, 4, 3]),
+    ] {
+        for focus in [false, true] {
+            let mut layout = check_ops(base());
+            let op = Op::MoveColumnToIndexById { id, index, focus };
+            check_ops_on_layout(&mut layout, [op]);
+            assert_eq!(active_x(&layout), before);
+            check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+            assert_eq!(active_x(&layout), before);
+
+            assert_eq!(layout.focus().unwrap().id(), &2);
+            let ws = layout.active_workspace().unwrap();
+            assert_eq!(column_order(ws), expected.map(|id| vec![id]));
+        }
+    }
+}
+
+#[test]
+fn column_actions_by_window_leave_layers_as_they_are() {
+    let layout = check_ops(
+        [Op::AddOutput(1)]
+            .into_iter()
+            .chain(add_windows([0]))
+            .chain([Op::SetOverlayOpen(true)])
+            .chain(add_windows([1, 2, 3]))
+            .chain([
+                Op::SetOverlayOpen(false),
+                Op::MoveColumnToIndexById {
+                    id: 3,
+                    index: 1,
+                    focus: true,
+                },
+                Op::ConsumeOrExpelWindowLeft { id: Some(1) },
+                Op::SetColumnDisplayById {
+                    id: 1,
+                    display: ColumnDisplay::Tabbed,
+                },
+            ]),
+    );
+    assert!(!layout.is_overlay_open());
+    assert_eq!(layout.focus().unwrap().id(), &0);
+
+    let tabbed = |ws: &Workspace<TestWindow>| -> Vec<usize> {
+        ws.tiles_with_ipc_layouts()
+            .filter(|(_, layout)| layout.column_display == Some(ColumnDisplay::Tabbed))
+            .map(|(tile, _)| *tile.window().id())
+            .collect()
+    };
+    assert!(tabbed(layout.active_workspace().unwrap()).is_empty());
+    let overlay = &layout.monitors().next().unwrap().overlay;
+    assert_eq!(column_order(overlay), [vec![3, 1], vec![2]]);
+    assert_eq!(tabbed(overlay), [3, 1]);
 }

@@ -1955,11 +1955,16 @@ impl<W: LayoutElement> Layout<W> {
         true
     }
 
-    pub fn move_column_to_index(&mut self, index: usize, focus: bool) {
-        let Some(workspace) = self.active_workspace_mut() else {
+    pub fn move_column_to_index(&mut self, window: Option<&W::Id>, index: usize, focus: bool) {
+        let workspace = if let Some(window) = window {
+            self.all_workspaces_mut().find(|ws| ws.has_window(window))
+        } else {
+            self.active_workspace_mut()
+        };
+        let Some(workspace) = workspace else {
             return;
         };
-        workspace.move_column_to_index(index, focus);
+        workspace.move_column_to_index(window, index, focus);
     }
 
     pub fn move_down(&mut self, focus: bool) {
@@ -2504,11 +2509,16 @@ impl<W: LayoutElement> Layout<W> {
         workspace.toggle_column_tabbed_display();
     }
 
-    pub fn set_column_display(&mut self, display: ColumnDisplay) {
-        let Some(workspace) = self.active_workspace_mut() else {
+    pub fn set_column_display(&mut self, window: Option<&W::Id>, display: ColumnDisplay) {
+        let workspace = if let Some(window) = window {
+            self.all_workspaces_mut().find(|ws| ws.has_window(window))
+        } else {
+            self.active_workspace_mut()
+        };
+        let Some(workspace) = workspace else {
             return;
         };
-        workspace.set_column_display(display);
+        workspace.set_column_display(window, display);
     }
 
     pub fn center_column(&mut self) {
