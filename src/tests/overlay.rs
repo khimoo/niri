@@ -1022,6 +1022,34 @@ fn moving_unfocused_normal_window_under_open_overlay_keeps_focus() {
 }
 
 #[test]
+fn only_a_referenced_workspace_moves_under_open_overlay() {
+    let (mut fixture, client) = setup();
+    map(&mut fixture, client, "normal");
+    let index = workspace_index(&mut fixture, "normal");
+    act(&mut fixture, Action::OpenOverlay);
+
+    act(&mut fixture, Action::MoveWorkspaceToIndex(1));
+    assert_eq!(workspace_index(&mut fixture, "normal"), index);
+
+    let id = window_id(&mut fixture, "normal");
+    let mut reference = None;
+    fixture.niri().layout.with_windows(|mapped, _, ws_id, _| {
+        if mapped.id() == id {
+            reference = ws_id.map(|id| WorkspaceReference::Id(id.get()));
+        }
+    });
+    act(
+        &mut fixture,
+        Action::MoveWorkspaceToIndexByRef {
+            new_idx: 1,
+            reference: reference.unwrap(),
+        },
+    );
+    assert_eq!(workspace_index(&mut fixture, "normal"), 0);
+    assert!(fixture.niri().layout.is_overlay_open());
+}
+
+#[test]
 fn moving_to_workspace_or_monitor_with_empty_overlay_open_moves_nothing() {
     for action in [
         Action::MoveWindowToWorkspace(WorkspaceReference::Index(2), true),

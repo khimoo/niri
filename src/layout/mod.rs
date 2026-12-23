@@ -4810,7 +4810,7 @@ impl<W: LayoutElement> Layout<W> {
         reference: Option<(Option<Output>, usize)>,
         new_idx: usize,
     ) {
-        if self.overlay_open {
+        if self.overlay_open && reference.is_none() {
             return;
         }
         let (monitor, old_idx) = if let Some((output, old_idx)) = reference {
